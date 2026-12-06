@@ -1910,8 +1910,7 @@ const ApsaraWidget = () => {
   const runningAgentCount = agentsList.filter((a) => a.status === 'in_progress' || a.status === 'queued').length;
   const activeModelShort = (liveConfig.activeModel || liveConfig.model || 'gemini-4-live')
     .replace('gemini-', '')
-    .replace('-flash-live-preview', '')
-    .replace('-extended-thinking', '+T');
+    .replace('-flash-live-preview', '');
 
   const omarchyStyleVars = currentTheme === 'omarchy' && omarchyTheme?.cssVars ? omarchyTheme.cssVars : undefined;
 
@@ -2265,10 +2264,8 @@ const ApsaraWidget = () => {
                       {(liveModels.length > 0
                         ? liveModels
                         : [
-                            { id: 'gemini-4-live', label: '4 Live (Auto)' },
-                            { id: 'gemini-3.8-live', label: '3.8 Live' },
-                            { id: 'gemini-3.8-live-extended-thinking', label: '3.8 Thinking' },
-                            { id: 'gemini-3.1-flash-live-preview', label: '3.1 Backup' },
+                            { id: 'gemini-4-live', label: 'Gemini 4 Live' },
+                            { id: 'gemini-3.1-flash-live-preview', label: 'Gemini 3.1 Live' },
                           ]
                       ).map((m) => (
                         <button

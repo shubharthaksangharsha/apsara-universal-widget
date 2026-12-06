@@ -916,10 +916,10 @@ body.screen-sharing-active::before {
     transform: translateX(-50%);
     max-width: min(460px, calc(100vw - 32px));
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
-    padding: 7px 14px;
-    border-radius: 999px;
+    padding: 8px 14px;
+    border-radius: 16px;
     background: rgba(15, 23, 42, 0.88);
     color: #f8fafc;
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -964,9 +964,11 @@ body.screen-sharing-active::before {
 }
 
 .activity-text {
+    white-space: normal;
+    word-break: break-word;
+    line-height: 1.38;
+    max-height: 74px;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
 }
 
 /* Inline Quick Text & Manual Push-to-Talk Bar */

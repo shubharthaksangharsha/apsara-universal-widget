@@ -19,7 +19,7 @@ Apsara Assistant combines a hardware-accelerated native **Omarchy Shell overlay 
 
 **Siri-Robot Core.** Blends Apple Siri's spinning iridescent plasma ring and live audio-reactive sine-wave canvas ribbons (`SiriRobotCore.js` / `ApsaraSiriCore.qml`) with Shubharthak's animated Pixel Robot (`mysecondwebsite/robot-sprites`): pulsing antenna, blinking visor eyes, 3-bar amplitude-reactive mouth, tilting head, ear-cupping `listen` pose, finger-to-lips `shh` mute pose, `thinking` chin pose, and speaking gestures.
 
-**Gemini Live Engine (`gemini-4-live` Primary + Multi-Model Failover).** Uses `gemini-4-live` as the primary Live selection with automatic failover to `gemini-3.8-live` and `gemini-3.1-flash-live-preview` (backup), plus selectable `gemini-3.8-live-extended-thinking` (`thinkingLevel` + `interactionStatus`). Supports `contextWindowCompression` for unlimited audio/video length, 2-hour `sessionResumption`, graceful `goAway` reconnects, input/output audio transcription, Auto & Manual Push-to-Talk (`activityStart` / `activityEnd`) VAD, `NON_BLOCKING` / `BLOCKING` tool scheduling, ephemeral token minting, and automatic search-grounding fallback across API billing tiers.
+**Gemini Live Engine (`gemini-4-live` + `gemini-3.1-flash-live-preview`).** Uses `gemini-4-live` as the primary Live model with automatic failover to `gemini-3.1-flash-live-preview`. Supports `contextWindowCompression` for unlimited audio/video length, 2-hour `sessionResumption`, graceful `goAway` reconnects, accumulated full-turn input/output audio transcription, Auto & Manual Push-to-Talk (`activityStart` / `activityEnd`) VAD, `NON_BLOCKING` / `BLOCKING` tool scheduling, and ephemeral token minting.
 
 **Gemini 4 Background Agents.** Launch asynchronous tasks via the Interactions API (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, `deep-research-preview-04-2026`, and `antigravity-preview-09-2026`) right from voice or the **Gemini 4 Agents** drawer. Runs stream with `last_event_id` SSE recovery, persist across restarts, support cancellation, and automatically report results back into active voice sessions.
 
@@ -98,6 +98,23 @@ apsara-widget electron      # Launches borderless floating Electron widget
 | Systemd user service | `~/.config/systemd/user/apsara-widget-backend.service` |
 | Hyprland hotkey & rules | `~/.config/hypr/apsara-widget.lua` (sourced from `bindings.lua`) |
 
+## Essential Tools
+
+Only a lean set of non-overlapping tools is active by default so Live sessions remain fast, with optional utilities toggleable in the **Tools** drawer:
+
+| Tool | Default | Purpose |
+| --- | --- | --- |
+| `delegate_gemini4_agent` | ON | Offload coding, architecture, or sandbox work to Gemini 4 Hydrogen/Neon/Carbon/Argon or Antigravity |
+| `run_deep_research` | ON | Autonomous web search & cited reports (`deep-research-preview-04-2026`) |
+| `manage_background_agents` | ON | List, inspect output, or cancel background agent runs |
+| `omarchy_system_info` | ON | Inspect Hyprland active window, workspaces, monitors, GPU & Omarchy palette |
+| `hyprland_control` | ON | Switch workspaces, focus/move/fullscreen/float/close windows, or launch apps |
+| `omarchy_control` | ON | Switch Omarchy OS themes, send `notify-send` alerts, or launch utilities |
+| `omarchy_plugin_bridge` | ON | Control `facecam-lock`, `game-manager`, `monitor-play`, and `theme-manager` |
+| `share_screen` / `share_camera` | ON | Live screen capture (`grim` / WebRTC) and camera streaming |
+| `change_theme` | ON | Switch widget UI theme (including live `omarchy` palette) |
+| `take_screenshot`, `clipboard`, `memory`, `files`, `open_url`, `generate_image`, `computer_use`, `send_email_to_shubharthak`, `googleSearch` | OFF (Toggleable) | On-demand Wayland screenshot, clipboard (`wl-copy`/`wl-paste`), memory, files, browser, image generation, mouse/keyboard control (`ydotool`/`wtype`), email, and paid search grounding |
+
 ## Agent API
 
 `apsara-widget` with no arguments toggles the overlay. Everything under `api` outputs structured JSON (`"ok": true` or `"ok": false` with error details) so scripts and AI agents can invoke Apsara programmatically:
@@ -107,7 +124,7 @@ apsara-widget electron      # Launches borderless floating Electron widget
 apsara-widget api tools
 apsara-widget api status
 apsara-widget api live get
-apsara-widget api live set '{"model":"gemini-3.8-live-extended-thinking","thinkingLevel":"high"}'
+apsara-widget api live set '{"model":"gemini-3.1-flash-live-preview","thinkingLevel":"low"}'
 
 # Direct Gemini 4 ask & background agent delegation
 apsara-widget api ask "Summarize Hyprland workspace rules" gemini-4-hydrogen

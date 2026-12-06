@@ -1,10 +1,9 @@
 /**
  * Apsara Universal Widget — Gemini Live Session Manager
  *
- * Implements the full Gemini Live API stack on `@google/genai`:
- *  - Primary model `gemini-4-live` with ordered automatic failover to
- *    `gemini-3.8-live` and `gemini-3.1-flash-live-preview` (backup)
- *  - Selectable `gemini-3.8-live-extended-thinking` with `thinkingLevel` & `interactionStatus`
+ * Implements the Gemini Live API stack on `@google/genai`:
+ *  - Primary model `gemini-4-live` with automatic failover to
+ *    `gemini-3.1-flash-live-preview`
  *  - Context window compression (unlimited audio/video session length)
  *  - 2-hour session resumption (`sessionResumption` handle tracking)
  *  - Graceful `goAway` reconnect before connection termination
@@ -25,6 +24,7 @@ const {
 } = require('@google/genai');
 const {
   DEFAULT_LIVE_MODEL,
+  normalizeLiveModelId,
   liveModelCapabilities,
   getLiveFallbackChain,
   resolveGeminiApiKey,
@@ -68,19 +68,18 @@ function prepareToolsForModel(rawTools = [], caps) {
     const functionDeclarations = tool.functionDeclarations.map((fn) => {
       const cloned = { ...fn };
 
-      // 3.1 legacy Live only supports synchronous execution without `behavior`
+      // 3.1 Live only supports synchronous execution without `behavior`
       if (caps.syncOnly) {
         delete cloned.behavior;
         return cloned;
       }
 
-      // 3.8 Extended Thinking requires NON_BLOCKING on all declarations
       if (caps.asyncOnly) {
         cloned.behavior = Behavior.NON_BLOCKING;
         return cloned;
       }
 
-      // 3.8 Live / 4 Live: preserve BLOCKING or NON_BLOCKING cleanly
+      // Gemini 4 Live: preserve BLOCKING or NON_BLOCKING cleanly
       if (cloned.behavior === 'NON_BLOCKING') {
         cloned.behavior = Behavior.NON_BLOCKING;
       } else if (cloned.behavior === 'BLOCKING') {
@@ -122,12 +121,10 @@ async function createEphemeralToken({
     httpOptions: { apiVersion: 'v1beta' },
   });
 
-  const caps = liveModelCapabilities(model);
   const now = Date.now();
   const expireTime = new Date(now + expireMinutes * 60 * 1000).toISOString();
   const newSessionExpireTime = new Date(now + newSessionWindowSeconds * 1000).toISOString();
-
-  const effectiveModel = caps.is4Live ? 'gemini-3.8-live' : model;
+  const effectiveModel = normalizeLiveModelId(model);
   const effectiveCaps = liveModelCapabilities(effectiveModel);
 
   const token = await ai.authTokens.create({
@@ -204,6 +201,8 @@ class LiveSessionManager {
     this.cancelledCallIds = new Set();
     this.declBehaviorMap = new Map(); // fnName -> 'BLOCKING' | 'NON_BLOCKING'
     this.goAwayTimer = null;
+    this.inputTranscriptBuf = '';
+    this.outputTranscriptBuf = '';
   }
 
   getPublicConfig() {
@@ -234,9 +233,10 @@ class LiveSessionManager {
     ];
     for (const key of allowed) {
       if (patch[key] !== undefined) {
-        this.config[key] = patch[key];
+        this.config[key] = key === 'model' ? normalizeLiveModelId(patch[key]) : patch[key];
       }
     }
+    this.config.model = normalizeLiveModelId(this.config.model);
     this.requestedModel = this.config.model;
     return this.getPublicConfig();
   }
@@ -307,7 +307,7 @@ class LiveSessionManager {
       };
     }
 
-    // Thinking config ONLY on models that accept thinkingLevel (omit on standard 3.8 Live)
+    // Thinking config ONLY on models that accept thinkingLevel (3.1 Live)
     if (caps.supportsThinkingConfig) {
       let level = String(this.config.thinkingLevel || 'medium').toLowerCase();
       if (!caps.thinkingMinimalAllowed && level === 'minimal') {
@@ -615,22 +615,39 @@ class LiveSessionManager {
     }
 
     if (sc.inputTranscription?.text) {
+      this.outputTranscriptBuf = '';
+      const chunk = String(sc.inputTranscription.text);
+      if (this.inputTranscriptBuf && chunk.startsWith(this.inputTranscriptBuf)) {
+        this.inputTranscriptBuf = chunk;
+      } else {
+        this.inputTranscriptBuf += chunk;
+      }
       this.emit({
         type: 'transcript',
         role: 'user',
-        text: sc.inputTranscription.text,
+        text: this.inputTranscriptBuf.replace(/\s+/g, ' ').trim(),
+        delta: chunk,
       });
     }
 
     if (sc.outputTranscription?.text) {
+      this.inputTranscriptBuf = '';
+      const chunk = String(sc.outputTranscription.text);
+      if (this.outputTranscriptBuf && chunk.startsWith(this.outputTranscriptBuf)) {
+        this.outputTranscriptBuf = chunk;
+      } else {
+        this.outputTranscriptBuf += chunk;
+      }
       this.emit({
         type: 'transcript',
         role: 'assistant',
-        text: sc.outputTranscription.text,
+        text: this.outputTranscriptBuf.replace(/\s+/g, ' ').trim(),
+        delta: chunk,
       });
     }
 
     if (sc.interrupted) {
+      this.outputTranscriptBuf = '';
       this.emit({ type: 'interrupted' });
     }
 
@@ -647,7 +664,9 @@ class LiveSessionManager {
     }
 
     if (sc.turnComplete) {
-      this.emit({ type: 'turn_complete' });
+      const finalText = this.outputTranscriptBuf.replace(/\s+/g, ' ').trim();
+      this.outputTranscriptBuf = '';
+      this.emit({ type: 'turn_complete', finalText });
     }
   }
 

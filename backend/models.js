@@ -1,9 +1,9 @@
 /**
  * Apsara Universal Widget — Gemini Model Registry & Capabilities
  *
- * Keeps Gemini 4 Live as the primary live voice selection with automatic
- * failover to Gemini 3.8 Live / 3.8 Extended Thinking / 3.1 Flash Live Preview,
- * plus Gemini 4 models & managed agents for background execution.
+ * Uses Gemini 4 Live (`gemini-4-live`) as primary with automatic fallback to
+ * Gemini 3.1 Live (`gemini-3.1-flash-live-preview`), plus Gemini 4 models &
+ * managed agents for background execution.
  */
 
 const fs = require('fs');
@@ -24,27 +24,15 @@ const AVAILABLE_VOICES = [
 const LIVE_MODELS = [
   {
     id: 'gemini-4-live',
-    label: '4 Live (Auto)',
-    description: 'Primary Gemini 4 Live voice with automatic failover to 3.8 Live & 3.1 Live',
+    label: 'Gemini 4 Live',
+    description: 'Primary real-time native audio & vision Live model',
     badge: 'PRIMARY',
   },
   {
-    id: 'gemini-3.8-live',
-    label: '3.8 Live',
-    description: 'Ultra-low-latency native audio dialogue with interleaved reasoning & async tools',
-    badge: 'FAST',
-  },
-  {
-    id: 'gemini-3.8-live-extended-thinking',
-    label: '3.8 Thinking',
-    description: 'Background reasoning with spoken fillers, thought summaries & interactionStatus',
-    badge: 'THINK',
-  },
-  {
     id: 'gemini-3.1-flash-live-preview',
-    label: '3.1 Live (Backup)',
-    description: 'Reliable backup Live API model with synchronous tool calling',
-    badge: 'BACKUP',
+    label: 'Gemini 3.1 Live',
+    description: 'Fast real-time Live API model',
+    badge: 'LIVE',
   },
 ];
 
@@ -98,61 +86,54 @@ const GEMINI4_MODELS = [
 
 const DEFAULT_GEMINI4_MODEL = 'gemini-4-hydrogen';
 
+function normalizeLiveModelId(model = '') {
+  const clean = String(model || DEFAULT_LIVE_MODEL).trim();
+  if (clean === 'gemini-3.1-flash-live-preview') return 'gemini-3.1-flash-live-preview';
+  return 'gemini-4-live';
+}
+
 function detectLiveModelFamily(model = '') {
   const m = String(model || '').toLowerCase().trim();
-  if (m.includes('4-live')) return 'gemini-4-live';
-  if (m.includes('3.8-live-extended')) return 'gemini-3.8-extended';
-  if (m.includes('3.8-live')) return 'gemini-3.8';
   if (m.includes('3.1-flash-live')) return 'gemini-3.1';
   if (m.includes('2.5-flash-native-audio')) return 'gemini-2.5';
-  return 'gemini-3.8';
+  return 'gemini-4-live';
 }
 
 /**
  * Capability matrix for each Live API family so session setup, thinking,
- * proactivity, and tool behavior never send unsupported fields.
+ * and tool behavior never send unsupported fields.
  */
 function liveModelCapabilities(model) {
   const family = detectLiveModelFamily(model);
   const is4Live = family === 'gemini-4-live';
-  const is38Extended = family === 'gemini-3.8-extended';
-  const is38 = family === 'gemini-3.8' || is4Live;
   const is31 = family === 'gemini-3.1';
   const is25 = family === 'gemini-2.5';
 
   return {
     family,
     is4Live,
-    is38Live: is38,
-    is38Extended,
     is31FlashLive: is31,
     is25Live: is25,
     syncOnly: is31,
-    asyncOnly: is38Extended,
-    supportsThinkingConfig: is31 || is38Extended || is25,
-    thinkingUsesLevel: is31 || is38Extended,
+    asyncOnly: false,
+    supportsThinkingConfig: is31 || is25,
+    thinkingUsesLevel: is31,
     thinkingMinimalAllowed: is31,
-    supportsFunctionScheduling: is38 || is25,
+    supportsFunctionScheduling: is4Live || is25,
     supportsAffectiveDialog: is25,
     supportsProactiveAudioToggle: is25,
-    proactiveAudioAlwaysOn: is38 || is38Extended,
-    supportsFullSessionClientContent: is38 || is38Extended || is31,
-    tracksInteractionStatus: is38Extended,
+    proactiveAudioAlwaysOn: is4Live,
+    supportsFullSessionClientContent: is4Live || is31,
+    tracksInteractionStatus: false,
   };
 }
 
 /**
  * Build ordered Live model failover chain starting from `requestedModel`.
- * Always preserves Gemini 3.8 Live and Gemini 3.1 Flash Live Preview as backups.
  */
 function getLiveFallbackChain(requestedModel = DEFAULT_LIVE_MODEL) {
-  const requested = String(requestedModel || DEFAULT_LIVE_MODEL).trim();
-  const baseOrder = [
-    requested,
-    'gemini-3.8-live',
-    'gemini-3.1-flash-live-preview',
-    'gemini-3.8-live-extended-thinking',
-  ];
+  const requested = normalizeLiveModelId(requestedModel);
+  const baseOrder = [requested, DEFAULT_BACKUP_LIVE_MODEL];
   return [...new Set(baseOrder.filter(Boolean))];
 }
 
@@ -198,6 +179,7 @@ module.exports = {
   DEFAULT_BACKUP_LIVE_MODEL,
   GEMINI4_MODELS,
   DEFAULT_GEMINI4_MODEL,
+  normalizeLiveModelId,
   detectLiveModelFamily,
   liveModelCapabilities,
   getLiveFallbackChain,

@@ -1,5 +1,5 @@
 /**
- * Apsara Live - Backend Server (Gemini 4 Live + 3.8/3.1 Failover + Gemini 4 Agents + Omarchy OS)
+ * Apsara Live - Backend Server (Gemini 4 Live + 3.1 Live + Gemini 4 Agents + Omarchy OS)
  */
 
 const express = require('express');
@@ -15,6 +15,7 @@ const {
   LIVE_MODELS,
   DEFAULT_LIVE_MODEL,
   GEMINI4_MODELS,
+  normalizeLiveModelId,
   liveModelCapabilities,
 } = require('./models');
 const {
@@ -58,7 +59,7 @@ const debugLog = (...args) => {
 // Persisted server-level Live API settings (model, voice, VAD, thinking)
 const LIVE_CONFIG_PATH = path.join(os.homedir(), '.config', 'apsara-widget', 'live-config.json');
 let serverLiveConfig = {
-  model: process.env.GEMINI_LIVE_MODEL || DEFAULT_LIVE_MODEL,
+  model: normalizeLiveModelId(process.env.GEMINI_LIVE_MODEL || DEFAULT_LIVE_MODEL),
   voice: process.env.GEMINI_LIVE_VOICE || 'Aoede',
   modality: 'AUDIO',
   thinkingLevel: 'medium',
@@ -79,6 +80,7 @@ function loadServerLiveConfig() {
     const saved = JSON.parse(fs.readFileSync(LIVE_CONFIG_PATH, 'utf8'));
     if (saved && typeof saved === 'object') {
       serverLiveConfig = { ...serverLiveConfig, ...saved };
+      serverLiveConfig.model = normalizeLiveModelId(serverLiveConfig.model);
     }
   } catch {
     // Ignore malformed config
@@ -87,6 +89,7 @@ function loadServerLiveConfig() {
 
 function saveServerLiveConfig(patch = {}) {
   serverLiveConfig = { ...serverLiveConfig, ...patch };
+  serverLiveConfig.model = normalizeLiveModelId(serverLiveConfig.model);
   try {
     fs.mkdirSync(path.dirname(LIVE_CONFIG_PATH), { recursive: true });
     fs.writeFileSync(LIVE_CONFIG_PATH, JSON.stringify(serverLiveConfig, null, 2), 'utf8');
@@ -185,14 +188,9 @@ function generateSystemPrompt() {
   }
   if (enabledTools.send_email_to_shubharthak) capabilities.push('Sending emails with attachments');
   if (enabledTools.take_screenshot) capabilities.push('Taking screenshots (Wayland grim / X11 fallback)');
-  if (enabledTools.copy_to_clipboard || enabledTools.get_clipboard_text || enabledTools.paste_from_clipboard) {
-    capabilities.push('Reading, writing, and pasting clipboard content');
-  }
-  if (enabledTools.store_memory || enabledTools.retrieve_memories) capabilities.push('Storing and recalling persistent memories');
-  if (enabledTools.read_file || enabledTools.browse_files) capabilities.push('Reading files and browsing directories');
-  if (enabledTools.create_file || enabledTools.edit_file || enabledTools.move_file || enabledTools.rename_file || enabledTools.delete_file) {
-    capabilities.push('Creating, editing, moving, renaming, and deleting files');
-  }
+  if (enabledTools.clipboard) capabilities.push('Reading, writing, and pasting clipboard content');
+  if (enabledTools.memory) capabilities.push('Storing and recalling persistent memories');
+  if (enabledTools.files) capabilities.push('Reading, listing, and editing local files');
   if (enabledTools.open_url) capabilities.push('Opening URLs in default browser');
   if (enabledTools.generate_image) capabilities.push('Generating images (Nano Banana / Gemini Image)');
   if (enabledTools.computer_use) capabilities.push('Desktop mouse & keyboard automation (ydotool/wtype on Wayland)');
@@ -205,8 +203,8 @@ function generateSystemPrompt() {
   if (enabledTools.run_deep_research) {
     toolUsageLines.push('- run_deep_research: Run autonomous deep web research and report completion automatically');
   }
-  if (enabledTools.list_background_agents) {
-    toolUsageLines.push('- list_background_agents / get_agent_result / cancel_background_agent: Check or cancel background agent tasks');
+  if (enabledTools.manage_background_agents) {
+    toolUsageLines.push('- manage_background_agents: List, inspect output, or cancel background agent tasks');
   }
   if (enabledTools.omarchy_system_info) {
     toolUsageLines.push('- omarchy_system_info: Inspect active Hyprland window, workspaces, monitors, GPU & Omarchy theme');
@@ -222,9 +220,9 @@ function generateSystemPrompt() {
   }
   if (enabledTools.send_email_to_shubharthak) toolUsageLines.push('- send_email_to_shubharthak: Send messages to Shubharthak with optional attachments');
   if (enabledTools.take_screenshot) toolUsageLines.push('- take_screenshot: Capture screen immediately');
-  if (enabledTools.copy_to_clipboard) toolUsageLines.push('- copy_to_clipboard / get_clipboard_text / paste_from_clipboard: System clipboard helpers');
-  if (enabledTools.store_memory) toolUsageLines.push('- store_memory / retrieve_memories / clear_memories: Persistent memory storage');
-  if (enabledTools.read_file) toolUsageLines.push('- read_file / browse_files / create_file / edit_file / move_file / rename_file / delete_file: File system access');
+  if (enabledTools.clipboard) toolUsageLines.push('- clipboard: Copy, read, or paste system clipboard text');
+  if (enabledTools.memory) toolUsageLines.push('- memory: Save, recall, or clear persistent user memories');
+  if (enabledTools.files) toolUsageLines.push('- files: Read, list directories, write, or append local files');
   if (enabledTools.open_url) toolUsageLines.push('- open_url: Open URLs in browser');
   if (enabledTools.generate_image) toolUsageLines.push('- generate_image: Generate images from text descriptions');
   if (enabledTools.computer_use) toolUsageLines.push('- computer_use: Mouse & keyboard control using screen coordinates');

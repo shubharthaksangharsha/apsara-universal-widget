@@ -64,82 +64,56 @@ const debugLog = (scope, ...args) => {
 // Tool enable/disable allowlist. Keep powerful destructive/shell tools opt-in while
 // enabling Gemini 4 Agents & safe Omarchy controls by default.
 let ENABLED_TOOLS = {
-  googleSearch: false, // Toggle ON in Tools drawer if your API key has Live Search Grounding billing tier
+  googleSearch: false,
 
-  // Gemini 4 Background Agents & Deep Research
+  // Core Gemini 4 & Deep Research
   delegate_gemini4_agent: true,
   run_deep_research: true,
-  list_background_agents: true,
-  get_agent_result: true,
-  cancel_background_agent: true,
+  manage_background_agents: true,
 
-  // Omarchy OS & Hyprland Native Tools
+  // Core Omarchy OS & Hyprland
   omarchy_system_info: true,
   hyprland_control: true,
   omarchy_control: true,
   omarchy_plugin_bridge: true,
 
-  // Opt-in local & desktop tools
-  send_email_to_shubharthak: false,
+  // Opt-in desktop utilities
   take_screenshot: false,
-  copy_to_clipboard: false,
-  get_clipboard_text: false,
-  paste_from_clipboard: false,
-  store_memory: false,
-  retrieve_memories: false,
-  clear_memories: false,
-  read_file: false,
-  browse_files: false,
-  create_file: false,
-  edit_file: false,
-  move_file: false,
-  rename_file: false,
-  delete_file: false,
+  clipboard: false,
+  memory: false,
+  files: false,
   open_url: false,
   generate_image: false,
-  computer_use: false,  // POWERFUL: Mouse & keyboard control (disabled by default for safety)
-  
-  // Always enabled (internal tools)
+  send_email_to_shubharthak: false,
+  computer_use: false,
+
+  // Core Live Vision & Theme
   share_screen: true,
   share_camera: true,
-  change_theme: true
+  change_theme: true,
 };
 
-// Tool metadata for UI display (with async behavior support)
+// Curated essential tool metadata for UI display (with async behavior support)
 const TOOL_METADATA = {
-  googleSearch: { name: 'Google Search', description: 'Real-time web search', async: false },
-  delegate_gemini4_agent: { name: 'Gemini 4 Agent', description: 'Delegate tasks to Hydrogen/Neon/Carbon/Argon or Antigravity background agents', async: true },
+  googleSearch: { name: 'Google Search', description: 'Live web grounding (paid tier)', async: false },
+  delegate_gemini4_agent: { name: 'Gemini 4 Agent', description: 'Delegate coding/reasoning to Hydrogen, Neon, Carbon, Argon or Antigravity', async: true },
   run_deep_research: { name: 'Deep Research', description: 'Autonomous cited web research via Deep Research Agent', async: true },
-  list_background_agents: { name: 'List Agents', description: 'List running and finished Gemini 4 background agent runs', async: false },
-  get_agent_result: { name: 'Agent Result', description: 'Fetch status and full output of a background agent run', async: false },
-  cancel_background_agent: { name: 'Cancel Agent', description: 'Cancel a running background agent task', async: false },
-  omarchy_system_info: { name: 'Omarchy Status', description: 'Inspect Hyprland workspaces, windows, monitors, GPU & Omarchy theme', async: false },
-  hyprland_control: { name: 'Hyprland Control', description: 'Switch workspaces, focus/move/fullscreen windows, launch apps', async: false },
-  omarchy_control: { name: 'Omarchy OS Control', description: 'Switch Omarchy theme, notify-send, launch Omarchy utilities', async: true },
+  manage_background_agents: { name: 'Manage Agents', description: 'List, read output, or cancel background agent runs', async: false },
+  omarchy_system_info: { name: 'Omarchy Status', description: 'Inspect active window, workspaces, monitors, GPU & Omarchy theme', async: false },
+  hyprland_control: { name: 'Hyprland Control', description: 'Switch workspaces, focus/move/fullscreen/close windows, launch apps', async: false },
+  omarchy_control: { name: 'Omarchy Control', description: 'Switch OS theme, notify-send alerts & launch Omarchy utilities', async: true },
   omarchy_plugin_bridge: { name: 'Omarchy Plugins', description: 'Control facecam-lock, game-manager, monitor-play & theme-manager', async: false },
-  send_email_to_shubharthak: { name: 'Send Email', description: 'Send messages with file attachments', async: true },
-  take_screenshot: { name: 'Take Screenshot', description: 'Capture screen (grim/slurp on Wayland, scrot fallback)', async: true },
-  copy_to_clipboard: { name: 'Copy to Clipboard', description: 'Copy text (wl-copy on Wayland)', async: true },
-  get_clipboard_text: { name: 'Get Clipboard', description: 'Read clipboard text (wl-paste on Wayland)', async: false },
-  paste_from_clipboard: { name: 'Paste Clipboard', description: 'Paste clipboard content (wtype/ydotool on Wayland)', async: true },
-  store_memory: { name: 'Store Memory', description: 'Save information', async: true },
-  retrieve_memories: { name: 'Retrieve Memories', description: 'Recall stored info', async: false },
-  clear_memories: { name: 'Clear Memories', description: 'Delete stored info', async: true },
-  read_file: { name: 'Read File', description: 'Read local files (text or base64)', async: false },
-  browse_files: { name: 'Browse Files', description: 'List files and directories', async: false },
-  create_file: { name: 'Create File', description: 'Create new files with content', async: true },
-  edit_file: { name: 'Edit File', description: 'Edit existing files', async: true },
-  move_file: { name: 'Move File', description: 'Move files to new location', async: true },
-  rename_file: { name: 'Rename File', description: 'Rename files', async: true },
-  delete_file: { name: 'Delete File', description: 'Delete files', async: true },
-  open_url: { name: 'Open URL', description: 'Open websites in browser', async: true },
+  take_screenshot: { name: 'Screenshot', description: 'Capture screen (grim/slurp on Wayland)', async: true },
+  clipboard: { name: 'Clipboard', description: 'Copy, read, or paste system clipboard (wl-copy/wl-paste)', async: false },
+  memory: { name: 'Memory', description: 'Save, recall, or clear persistent user notes', async: false },
+  files: { name: 'Files', description: 'Read, list, write, or append local files', async: false },
+  open_url: { name: 'Open URL', description: 'Open websites in default browser', async: true },
   generate_image: { name: 'Generate Image', description: 'AI image generation (Nano Banana)', async: true },
-  computer_use: { name: 'Computer Use', description: 'Control mouse & keyboard (ydotool/wtype on Wayland, xdotool fallback)', async: true },
-  
-  // Always enabled (internal tools)
-  share_screen: { name: 'Share Screen', description: 'Share screen with Apsara', async: true },
-  share_camera: { name: 'Share Camera', description: 'Share camera with Apsara', async: true },
-  change_theme: { name: 'Change Theme', description: 'Change UI theme (includes live Omarchy palette)', async: true }
+  send_email_to_shubharthak: { name: 'Send Email', description: 'Send emails with optional attachments', async: true },
+  computer_use: { name: 'Computer Use', description: 'Control mouse & keyboard (ydotool/wtype)', async: true },
+  share_screen: { name: 'Share Screen', description: 'Live desktop screen sharing', async: true },
+  share_camera: { name: 'Share Camera', description: 'Live webcam sharing', async: true },
+  change_theme: { name: 'Change Theme', description: 'Switch widget UI theme (includes live Omarchy)', async: true },
 };
 
 // Tool order and async settings (can be customized by user)
@@ -1698,167 +1672,53 @@ function getToolDeclarations() {
     }, 'take_screenshot'));
   }
 
-  if (ENABLED_TOOLS.copy_to_clipboard) {
+  if (ENABLED_TOOLS.clipboard) {
     functionDeclarations.push(addBehavior({
-      name: 'copy_to_clipboard',
-      description: 'Copy text to the system clipboard.',
-      parameters: {
-        type: 'object',
-        properties: { text: { type: 'string' } },
-        required: ['text']
-      }
-    }, 'copy_to_clipboard'));
-  }
-
-  if (ENABLED_TOOLS.get_clipboard_text) {
-    functionDeclarations.push(addBehavior({
-      name: 'get_clipboard_text',
-      description: 'Get the current text from system clipboard.',
-      parameters: { type: 'object', properties: {} }
-    }, 'get_clipboard_text'));
-  }
-
-  if (ENABLED_TOOLS.paste_from_clipboard) {
-    functionDeclarations.push(addBehavior({
-      name: 'paste_from_clipboard',
-      description: 'Simulate keyboard paste (Ctrl+V/Cmd+V).',
-      parameters: { type: 'object', properties: {} }
-    }, 'paste_from_clipboard'));
-  }
-
-  if (ENABLED_TOOLS.store_memory) {
-    functionDeclarations.push(addBehavior({
-      name: 'store_memory',
-      description: 'Store a memory/note for later retrieval.',
-      parameters: {
-        type: 'object',
-        properties: { content: { type: 'string' }, category: { type: 'string' } },
-        required: ['content']
-      }
-    }, 'store_memory'));
-  }
-
-  if (ENABLED_TOOLS.retrieve_memories) {
-    functionDeclarations.push(addBehavior({
-      name: 'retrieve_memories',
-      description: 'Retrieve stored memories/notes.',
-      parameters: { type: 'object', properties: { query: { type: 'string' } } }
-    }, 'retrieve_memories'));
-  }
-
-  if (ENABLED_TOOLS.clear_memories) {
-    functionDeclarations.push(addBehavior({
-      name: 'clear_memories',
-      description: 'Clear memories (all or by category).',
-      parameters: { type: 'object', properties: { category: { type: 'string' } } }
-    }, 'clear_memories'));
-  }
-
-  if (ENABLED_TOOLS.read_file) {
-    functionDeclarations.push(addBehavior({
-      name: 'read_file',
-      description: 'Read a file from the local filesystem. Returns file content as text OR base64. TO EMAIL A FILE: Use asBase64=true, then pass result.base64Content to send_email_to_shubharthak with result.filename and result.mimeType.',
+      name: 'clipboard',
+      description: 'Copy, read, or paste text with the system clipboard.',
       parameters: {
         type: 'object',
         properties: {
-          filePath: { type: 'string', description: 'Absolute or relative path to the file (e.g., /home/user/start.sh or ./backend/start.sh)' },
-          asBase64: { type: 'boolean', description: 'REQUIRED for email: true = returns base64Content (for attachments), false = returns text content (for reading). Set to true when emailing files.' }
+          action: { type: 'string', enum: ['copy', 'get', 'paste'], description: 'Clipboard action' },
+          text: { type: 'string', description: 'Text to copy when action=copy' },
         },
-        required: ['filePath']
-      }
-    }, 'read_file'));
+        required: ['action'],
+      },
+    }, 'clipboard'));
   }
 
-  if (ENABLED_TOOLS.browse_files) {
+  if (ENABLED_TOOLS.memory) {
     functionDeclarations.push(addBehavior({
-      name: 'browse_files',
-      description: 'Browse and list files and directories in a given path. Shows directories and files with details.',
+      name: 'memory',
+      description: 'Store, retrieve, or clear persistent notes and user preferences.',
       parameters: {
         type: 'object',
         properties: {
-          dirPath: { type: 'string', description: 'Directory path to browse (defaults to user home directory)' },
-          includeHidden: { type: 'boolean', description: 'Include hidden files/folders (default: false)' }
-        }
-      }
-    }, 'browse_files'));
-  }
-
-  if (ENABLED_TOOLS.create_file) {
-    functionDeclarations.push(addBehavior({
-      name: 'create_file',
-      description: 'Create a new file with content. Automatically creates parent directories if needed.',
-      parameters: {
-        type: 'object',
-        properties: {
-          filePath: { type: 'string', description: 'Path where to create the file (e.g., /home/user/notes.txt)' },
-          content: { type: 'string', description: 'Content to write to the file' },
-          overwrite: { type: 'boolean', description: 'Overwrite if file exists (default: false)' }
+          action: { type: 'string', enum: ['save', 'recall', 'clear'], description: 'Memory action' },
+          content: { type: 'string', description: 'Text to remember when action=save' },
+          query: { type: 'string', description: 'Optional search filter when action=recall' },
+          category: { type: 'string', description: 'Optional memory tag/category' },
         },
-        required: ['filePath', 'content']
-      }
-    }, 'create_file'));
+        required: ['action'],
+      },
+    }, 'memory'));
   }
 
-  if (ENABLED_TOOLS.edit_file) {
+  if (ENABLED_TOOLS.files) {
     functionDeclarations.push(addBehavior({
-      name: 'edit_file',
-      description: 'Edit an existing file. Can replace entire content or append to the end.',
+      name: 'files',
+      description: 'Read, list directories, write, or append local files.',
       parameters: {
         type: 'object',
         properties: {
-          filePath: { type: 'string', description: 'Path to the file to edit' },
-          content: { type: 'string', description: 'New content or content to append' },
-          mode: { type: 'string', description: 'Edit mode: "write" (replace all) or "append" (add to end). Default: "write"' }
+          action: { type: 'string', enum: ['read', 'list', 'write', 'append'], description: 'File action' },
+          path: { type: 'string', description: 'Target file or directory path' },
+          content: { type: 'string', description: 'Text content for write/append' },
+          asBase64: { type: 'boolean', description: 'Return base64Content when action=read for attachments' },
         },
-        required: ['filePath', 'content']
-      }
-    }, 'edit_file'));
-  }
-
-  if (ENABLED_TOOLS.move_file) {
-    functionDeclarations.push(addBehavior({
-      name: 'move_file',
-      description: 'Move a file to a new location. Can also be used to move files between directories.',
-      parameters: {
-        type: 'object',
-        properties: {
-          sourcePath: { type: 'string', description: 'Current file path' },
-          destinationPath: { type: 'string', description: 'New file path (full path with filename)' },
-          overwrite: { type: 'boolean', description: 'Overwrite if destination exists (default: false)' }
-        },
-        required: ['sourcePath', 'destinationPath']
-      }
-    }, 'move_file'));
-  }
-
-  if (ENABLED_TOOLS.rename_file) {
-    functionDeclarations.push(addBehavior({
-      name: 'rename_file',
-      description: 'Rename a file (stays in same directory). For moving to different directory, use move_file.',
-      parameters: {
-        type: 'object',
-        properties: {
-          filePath: { type: 'string', description: 'Current file path' },
-          newName: { type: 'string', description: 'New filename (just the name, not full path)' }
-        },
-        required: ['filePath', 'newName']
-      }
-    }, 'rename_file'));
-  }
-
-  if (ENABLED_TOOLS.delete_file) {
-    functionDeclarations.push(addBehavior({
-      name: 'delete_file',
-      description: 'Delete a file (PERMANENT). Requires confirmation=true for safety. Ask user before calling.',
-      parameters: {
-        type: 'object',
-        properties: {
-          filePath: { type: 'string', description: 'Path to file to delete' },
-          confirm: { type: 'boolean', description: 'Safety confirmation - MUST be true to delete. Always ask user first!' }
-        },
-        required: ['filePath', 'confirm']
-      }
-    }, 'delete_file'));
+        required: ['action'],
+      },
+    }, 'files'));
   }
 
   if (ENABLED_TOOLS.open_url) {
@@ -2061,40 +1921,26 @@ function getToolDeclarations() {
     }, 'run_deep_research'));
   }
 
-  if (ENABLED_TOOLS.list_background_agents) {
+  if (ENABLED_TOOLS.manage_background_agents) {
     functionDeclarations.push(addBehavior({
-      name: 'list_background_agents',
-      description: 'List active, queued, and completed Gemini 4 background agent tasks and their status.',
-      parameters: { type: 'object', properties: {} }
-    }, 'list_background_agents'));
-  }
-
-  if (ENABLED_TOOLS.get_agent_result) {
-    functionDeclarations.push(addBehavior({
-      name: 'get_agent_result',
-      description: 'Retrieve the full status, thought summary, and output of a Gemini 4 background agent by task ID.',
+      name: 'manage_background_agents',
+      description: 'List active/finished background agents, inspect a task result, or cancel a running task.',
       parameters: {
         type: 'object',
         properties: {
-          taskId: { type: 'string', description: 'Background agent task ID (e.g. agt_...)' }
+          action: {
+            type: 'string',
+            enum: ['list', 'get', 'cancel'],
+            description: 'Management action (list | get | cancel)'
+          },
+          taskId: {
+            type: 'string',
+            description: 'Task ID (required when action=get or cancel)'
+          }
         },
-        required: ['taskId']
+        required: ['action']
       }
-    }, 'get_agent_result'));
-  }
-
-  if (ENABLED_TOOLS.cancel_background_agent) {
-    functionDeclarations.push(addBehavior({
-      name: 'cancel_background_agent',
-      description: 'Cancel a running Gemini 4 background agent task.',
-      parameters: {
-        type: 'object',
-        properties: {
-          taskId: { type: 'string', description: 'Background agent task ID to cancel' }
-        },
-        required: ['taskId']
-      }
-    }, 'cancel_background_agent'));
+    }, 'manage_background_agents'));
   }
 
   if (ENABLED_TOOLS.omarchy_system_info) {
@@ -2222,44 +2068,27 @@ async function executeTool(functionName, args) {
       case 'take_screenshot':
         return await takeScreenshot();
       
-      case 'copy_to_clipboard':
-        return await copyToClipboard(args.text);
-      
-      case 'get_clipboard_text':
-        return await getClipboardText();
-      
-      case 'paste_from_clipboard':
-        return await pasteFromClipboard();
-      
-      case 'store_memory':
-        return await storeMemory(args.content, args.category);
-      
-      case 'retrieve_memories':
-        return await retrieveMemories(args.query);
-      
-      case 'clear_memories':
-        return await clearMemories(args.category);
-      
-      case 'read_file':
-        return await readFile(args.filePath, args.asBase64);
-      
-      case 'browse_files':
-        return await browseFiles(args.dirPath, args.includeHidden);
-      
-      case 'create_file':
-        return await createFile(args.filePath, args.content, args.overwrite);
-      
-      case 'edit_file':
-        return await editFile(args.filePath, args.content, args.mode);
-      
-      case 'move_file':
-        return await moveFile(args.sourcePath, args.destinationPath, args.overwrite);
-      
-      case 'rename_file':
-        return await renameFile(args.filePath, args.newName);
-      
-      case 'delete_file':
-        return await deleteFile(args.filePath, args.confirm);
+      case 'clipboard': {
+        if (args.action === 'copy') return await copyToClipboard(args.text);
+        if (args.action === 'get') return await getClipboardText();
+        if (args.action === 'paste') return await pasteFromClipboard();
+        return { success: false, error: `Unknown clipboard action: ${args.action}` };
+      }
+
+      case 'memory': {
+        if (args.action === 'save') return await storeMemory(args.content, args.category);
+        if (args.action === 'recall') return await retrieveMemories(args.query);
+        if (args.action === 'clear') return await clearMemories(args.category);
+        return { success: false, error: `Unknown memory action: ${args.action}` };
+      }
+
+      case 'files': {
+        if (args.action === 'read') return await readFile(args.path, args.asBase64);
+        if (args.action === 'list') return await browseFiles(args.path, false);
+        if (args.action === 'write') return await editFile(args.path, args.content, 'write');
+        if (args.action === 'append') return await editFile(args.path, args.content, 'append');
+        return { success: false, error: `Unknown files action: ${args.action}` };
+      }
       
       case 'open_url':
         return await openUrl(args.url);
@@ -2301,28 +2130,31 @@ async function executeTool(functionName, args) {
         };
       }
 
-      case 'list_background_agents':
-        return {
-          success: true,
-          agents: listAgents().map((a) => ({
-            id: a.id,
-            model: a.model,
-            modelLabel: a.modelLabel,
-            status: a.status,
-            prompt: a.prompt.slice(0, 140),
-            updatedAt: a.updatedAt,
-          })),
-        };
-
-      case 'get_agent_result': {
-        const task = await getAgentStatus(args.taskId, { refresh: true });
-        if (!task) return { success: false, error: `Unknown agent task: ${args.taskId}` };
-        return { success: true, agent: task };
-      }
-
-      case 'cancel_background_agent': {
-        const cancelled = await cancelAgent(args.taskId);
-        return { success: true, agent: cancelled };
+      case 'manage_background_agents': {
+        const act = String(args.action || 'list').toLowerCase();
+        if (act === 'list') {
+          return {
+            success: true,
+            agents: listAgents().map((a) => ({
+              id: a.id,
+              model: a.model,
+              modelLabel: a.modelLabel,
+              status: a.status,
+              prompt: a.prompt.slice(0, 140),
+              updatedAt: a.updatedAt,
+            })),
+          };
+        }
+        if (act === 'get') {
+          const task = await getAgentStatus(args.taskId, { refresh: true });
+          if (!task) return { success: false, error: `Unknown agent task: ${args.taskId}` };
+          return { success: true, agent: task };
+        }
+        if (act === 'cancel') {
+          const cancelled = await cancelAgent(args.taskId);
+          return { success: true, agent: cancelled };
+        }
+        return { success: false, error: `Unknown action: ${act}` };
       }
 
       case 'omarchy_system_info':

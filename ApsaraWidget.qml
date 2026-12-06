@@ -44,10 +44,8 @@ Item {
   property string thinkingLevel: "medium"
 
   property var liveModels: [
-    { id: "gemini-4-live", label: "4 Live (Auto)" },
-    { id: "gemini-3.8-live", label: "3.8 Live" },
-    { id: "gemini-3.8-live-extended-thinking", label: "3.8 Thinking" },
-    { id: "gemini-3.1-flash-live-preview", label: "3.1 Backup" }
+    { id: "gemini-4-live", label: "Gemini 4 Live" },
+    { id: "gemini-3.1-flash-live-preview", label: "Gemini 3.1 Live" }
   ]
   property var availableVoices: ["Aoede", "Kore", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Zephyr"]
   property var agentsList: []
@@ -690,19 +688,28 @@ Item {
         }
       }
 
-      // 2. Transcript / Activity Pill above widget
+      // 2. Transcript / Activity Pill above widget (wraps cleanly across full sentence)
+      TextMetrics {
+        id: transcriptMetrics
+        font.family: Commons.Style.font.family
+        font.pixelSize: Commons.Style.font.bodySmall
+        text: root.activityText
+      }
+
       Rectangle {
         visible: root.activityText !== ""
         anchors.right: parent.right
-        width: Math.min(Commons.Style.space(450), activityRow.implicitWidth + Commons.Style.space(22))
-        height: Math.max(Commons.Style.space(32), activityRow.implicitHeight + Commons.Style.space(10))
-        radius: height / 2
+        readonly property real contentW: Math.min(transcriptMetrics.width + 4, Commons.Style.space(340))
+        readonly property real badgeW: root.activityBadge !== "" ? (badgeTxt.implicitWidth + 18) : 0
+        width: Math.max(Commons.Style.space(160), badgeW + contentW + Commons.Style.space(26))
+        height: Math.max(Commons.Style.space(34), activityBodyTxt.implicitHeight + Commons.Style.space(16))
+        radius: Commons.Style.space(16)
         color: root.surfaceBg
         border.width: 1
         border.color: root.surfaceBorder
 
         Row {
-          id: activityRow
+          id: badgeRow
           anchors.centerIn: parent
           spacing: Commons.Style.space(8)
           Rectangle {
@@ -711,7 +718,8 @@ Item {
             height: 18
             radius: 9
             color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
-            anchors.verticalCenter: parent.verticalCenter
+            anchors.top: parent.top
+            anchors.topMargin: 1
             Text {
               id: badgeTxt
               anchors.centerIn: parent
@@ -724,14 +732,16 @@ Item {
             }
           }
           Text {
+            id: activityBodyTxt
+            width: Math.min(transcriptMetrics.width + 4, Commons.Style.space(340))
             text: root.activityText
             textFormat: Text.PlainText
             font.family: Commons.Style.font.family
             font.pixelSize: Commons.Style.font.bodySmall
             color: root.surfaceText
-            width: Math.min(implicitWidth, Commons.Style.space(360))
-            elide: Text.ElideRight
-            anchors.verticalCenter: parent.verticalCenter
+            wrapMode: Text.WordWrap
+            maximumLineCount: 4
+            elide: Text.ElideLeft
           }
         }
         MouseArea {
@@ -872,8 +882,7 @@ Item {
                   anchors.centerIn: parent
                   text: (root.voiceConnected ? root.activeModel : root.configuredModel)
                           .replace("gemini-", "")
-                          .replace("-flash-live-preview", "")
-                          .replace("-extended-thinking", "+T") +
+                          .replace("-flash-live-preview", "") +
                         (root.runningAgentCount > 0 ? " · " + root.runningAgentCount + " agt" : "")
                   textFormat: Text.PlainText
                   font.family: Commons.Style.font.family
