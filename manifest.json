@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "apsara.widget",
+  "name": "Apsara Assistant",
+  "version": "2.0.0",
+  "author": "Shubharthak",
+  "description": "Floating Siri-Robot Gemini Live voice companion, Omarchy OS controller & Gemini 4 background agent runner",
+  "icon": "docs/icon.svg",
+  "kinds": [
+    "overlay",
+    "bar-widget"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "ApsaraWidget.qml",
+    "barWidget": "ApsaraBarWidget.qml"
+  }
+}

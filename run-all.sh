@@ -1,126 +1,90 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Prefer explicit backend and widget folders if present
-if [ -d "$SCRIPT_DIR/backend" ]; then
-  BACK_DIR="$SCRIPT_DIR/backend"
-else
-  BACK_DIR="$SCRIPT_DIR"
+# Apsara Universal Widget — Local Development Runner (Omarchy / Wayland + Cross-Platform)
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+BACKEND_DIR="$SCRIPT_DIR/backend"
+FRONTEND_DIR="$SCRIPT_DIR/apsara-widget-app"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+echo -e "${BLUE}╔══════════════════════════════════════════════════════╗${NC}"
+echo -e "${BLUE}║    🤖 Apsara Universal Widget — Full Stack Runner    ║${NC}"
+echo -e "${BLUE}╚══════════════════════════════════════════════════════╝${NC}"
+
+# Check Node.js
+if ! command -v node >/dev/null 2>&1; then
+  echo -e "${RED}❌ Node.js not found. Install Node.js 18+ first.${NC}"
+  exit 1
 fi
 
-if [ -d "$SCRIPT_DIR/apsara-widget-app" ]; then
-  WIDGET_DIR="$SCRIPT_DIR/apsara-widget-app"
-else
-  WIDGET_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-fi
-
-echo "Running install+start helper"
-echo "Backend dir: $BACK_DIR"
-echo "Widget dir:  $WIDGET_DIR"
-
-# Check for required system dependencies on Linux
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-  echo "\n🔍 Checking Linux system dependencies..."
-  MISSING_DEPS=()
-  
-  # Check for screenshot tools
-  if ! command -v gnome-screenshot &> /dev/null && ! command -v scrot &> /dev/null; then
-    MISSING_DEPS+=("gnome-screenshot or scrot (for screenshots)")
-  fi
-  
-  # Check for clipboard tools
-  if ! command -v xclip &> /dev/null && ! command -v xsel &> /dev/null; then
-    MISSING_DEPS+=("xclip or xsel (for clipboard)")
-  fi
-  
-  # Check for keyboard automation
-  if ! command -v xdotool &> /dev/null; then
-    MISSING_DEPS+=("xdotool (for paste automation)")
-  fi
-  
-  if [ ${#MISSING_DEPS[@]} -ne 0 ]; then
-    echo "\n⚠️  WARNING: Missing system dependencies for Apsara tools:"
-    for dep in "${MISSING_DEPS[@]}"; do
-      echo "   - $dep"
+# Check platform desktop tools on Linux
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == "wayland" ]]; then
+    echo -e "${GREEN}✅ Wayland session detected (${XDG_CURRENT_DESKTOP:-Hyprland/Omarchy})${NC}"
+    for bin in grim wl-copy wl-paste wtype pactl parecord paplay; do
+      command -v "$bin" >/dev/null 2>&1 || echo -e "${YELLOW}⚠️  Optional Wayland/Audio tool missing: $bin${NC}"
     done
-    echo "\n📦 Install them with:"
-    echo "   Ubuntu/Debian: sudo apt install gnome-screenshot xclip xdotool"
-    echo "   Fedora/RHEL:   sudo dnf install gnome-screenshot xclip xdotool"
-    echo "   Arch:          sudo pacman -S gnome-screenshot xclip xdotool"
-    echo "\nContinuing anyway... (tools will fail if dependencies are missing)\n"
-    sleep 3
   else
-    echo "✅ All system dependencies found!"
+    echo -e "${YELLOW}ℹ️  X11 session detected${NC}"
   fi
 fi
 
-# Check .env presence
-if [ ! -f "$BACK_DIR/.env" ]; then
-  if [ -f "$BACK_DIR/.env.example" ]; then
-    echo "'.env' not found in $BACK_DIR. Copying from .env.example..."
-    cp "$BACK_DIR/.env.example" "$BACK_DIR/.env"
-    echo "Copied .env.example -> .env (please verify secrets/keys)."
-  else
-    echo "\nERROR: .env not found in backend folder ($BACK_DIR)."
-    echo "Please create $BACK_DIR/.env (or copy from .env.example) and set required keys, then re-run this script."
-    exit 2
-  fi
+# Ensure dependencies
+if [[ ! -d "$BACKEND_DIR/node_modules" ]]; then
+  echo -e "${BLUE}📦 Installing backend dependencies...${NC}"
+  (cd "$BACKEND_DIR" && npm install)
 fi
 
-# --- Backend: install & run ---
-if [ -f "$BACK_DIR/package.json" ]; then
-  echo "\nDetected Node backend (package.json). Installing..."
-  (cd "$BACK_DIR" && npm install)
-
-  echo "Starting backend (npm run start) in background. Logs: $BACK_DIR/back.log"
-  (cd "$BACK_DIR" && nohup npm run start > "$BACK_DIR/back.log" 2>&1 &)
-
-elif [ -f "$BACK_DIR/requirements.txt" ]; then
-  echo "\nDetected Python backend (requirements.txt). Setting up virtualenv and installing..."
-  python3 -m venv "$BACK_DIR/.venv" || python -m venv "$BACK_DIR/.venv"
-  # shellcheck source=/dev/null
-  source "$BACK_DIR/.venv/bin/activate"
-  pip install --upgrade pip
-  pip install -r "$BACK_DIR/requirements.txt"
-
-  # Try common entrypoints
-  if [ -f "$BACK_DIR/app.py" ]; then
-    ENTRY="app.py"
-  elif [ -f "$BACK_DIR/server.py" ]; then
-    ENTRY="server.py"
-  elif [ -f "$BACK_DIR/main.py" ]; then
-    ENTRY="main.py"
-  else
-    ENTRY=""
-  fi
-
-  if [ -n "$ENTRY" ]; then
-    echo "Starting Python backend ($ENTRY) in background. Logs: $BACK_DIR/back.log"
-    (cd "$BACK_DIR" && nohup python "$ENTRY" > "$BACK_DIR/back.log" 2>&1 &)
-  else
-    echo "No obvious Python entrypoint found (app.py / server.py / main.py). Start your backend manually after install."
-  fi
-
-else
-  echo "\nNo package.json or requirements.txt found in $BACK_DIR. Skipping backend install/start."
+if [[ ! -d "$FRONTEND_DIR/node_modules" ]]; then
+  echo -e "${BLUE}📦 Installing frontend dependencies...${NC}"
+  (cd "$FRONTEND_DIR" && npm install)
 fi
 
-# --- Widget (frontend) install & run ---
-if [ -f "$WIDGET_DIR/package.json" ]; then
-  echo "\nInstalling widget (frontend) modules..."
-  (cd "$WIDGET_DIR" && npm install)
-
-  # Prefer electron script if present
-  if (cd "$WIDGET_DIR" && npm run | grep -q " electron"); then
-    echo "Running 'npm run electron' (Electron)"
-    (cd "$WIDGET_DIR" && npm run electron)
-  else
-    echo "Starting widget (npm run start) in foreground. Press Ctrl+C to stop."
-    (cd "$WIDGET_DIR" && npm run start)
-  fi
-else
-  echo "\nNo package.json in widget dir ($WIDGET_DIR). Cannot install/start widget."
+# Load local env if ~/.config/apsara-widget/env exists and backend/.env doesn't
+if [[ ! -f "$BACKEND_DIR/.env" && -f "$HOME/.config/apsara-widget/env" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$HOME/.config/apsara-widget/env" || true
+  set +a
 fi
 
-echo "\nDone."
+if [[ ! -f "$BACKEND_DIR/.env" && -z "${GEMINI_API_KEY:-}" ]]; then
+  cp "$BACKEND_DIR/.env.example" "$BACKEND_DIR/.env"
+  echo -e "${YELLOW}⚠️  Created backend/.env from template — set GEMINI_API_KEY there or in ~/.config/apsara-widget/env${NC}"
+fi
+
+# Free ports 3000 / 3001 if already bound by old dev instances
+for p in 3000 3001; do
+  if command -v fuser >/dev/null 2>&1; then
+    fuser -k "${p}/tcp" >/dev/null 2>&1 || true
+  fi
+done
+
+echo -e "${GREEN}🚀 Starting Apsara Backend (port 3000)...${NC}"
+(cd "$BACKEND_DIR" && PORT=3000 node server.js) &
+BACKEND_PID=$!
+
+cleanup() {
+  echo -e "\n${YELLOW}🛑 Shutting down backend & frontend...${NC}"
+  kill "$BACKEND_PID" 2>/dev/null || true
+  exit 0
+}
+trap cleanup INT TERM EXIT
+
+# Wait briefly for health endpoint
+for _ in $(seq 1 20); do
+  if curl -sf http://127.0.0.1:3000/health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.3
+done
+
+echo -e "${GREEN}🌐 Starting React Frontend (port 3001)...${NC}"
+cd "$FRONTEND_DIR"
+PORT=3001 npm start

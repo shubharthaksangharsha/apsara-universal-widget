@@ -5,13 +5,9 @@
  * SYSTEM DEPENDENCIES (for clipboard and screenshot tools):
  * 
  * Linux:
- *   - Screenshot: gnome-screenshot OR scrot
- *   - Clipboard: xclip OR xsel
- *   - Paste automation: xdotool
- *   Install: sudo apt install gnome-screenshot xclip xdotool (Ubuntu/Debian)
- *            sudo dnf install gnome-screenshot xclip xdotool (Fedora/RHEL)
- *            sudo pacman -S gnome-screenshot xclip xdotool (Arch)
- * 
+ *   - Omarchy / Wayland: grim, slurp, wl-clipboard, wtype, ydotool, hyprctl
+ *   - X11 fallback: gnome-screenshot/scrot, xclip/xsel, xdotool
+ *
  * macOS:
  *   - All tools are built-in (screencapture, pbcopy, pbpaste, osascript)
  *   - No additional installation required
@@ -24,12 +20,32 @@
 
 const nodemailer = require('nodemailer');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { exec } = require('child_process');
 const { promisify } = require('util');
 const { GoogleGenAI } = require('@google/genai');
+const {
+  captureScreenshotLinux,
+  copyClipboardLinux,
+  getClipboardLinux,
+  pasteClipboardLinux,
+  computerUseLinux,
+  getOmarchySystemInfo,
+  hyprlandControl,
+  omarchyControl,
+  omarchyPluginBridge,
+} = require('./omarchy');
+const {
+  runBackgroundAgent,
+  listAgents,
+  getAgentStatus,
+  cancelAgent,
+} = require('./agents');
+const { resolveGeminiApiKey } = require('./models');
 
 const execAsync = promisify(exec);
+const TOOLS_CONFIG_PATH = path.join(os.homedir(), '.config', 'apsara-widget', 'tools-config.json');
 
 // Structured debug configuration (per-feature)
 const DEBUG = {
@@ -45,11 +61,25 @@ const debugLog = (scope, ...args) => {
   }
 };
 
-// Tool enable/disable allowlist. Disable everything except googleSearch by default.
+// Tool enable/disable allowlist. Keep powerful destructive/shell tools opt-in while
+// enabling Gemini 4 Agents & safe Omarchy controls by default.
 let ENABLED_TOOLS = {
-  googleSearch: true,
+  googleSearch: false, // Toggle ON in Tools drawer if your API key has Live Search Grounding billing tier
 
-  // Disabled by default for Gemini stability
+  // Gemini 4 Background Agents & Deep Research
+  delegate_gemini4_agent: true,
+  run_deep_research: true,
+  list_background_agents: true,
+  get_agent_result: true,
+  cancel_background_agent: true,
+
+  // Omarchy OS & Hyprland Native Tools
+  omarchy_system_info: true,
+  hyprland_control: true,
+  omarchy_control: true,
+  omarchy_plugin_bridge: true,
+
+  // Opt-in local & desktop tools
   send_email_to_shubharthak: false,
   take_screenshot: false,
   copy_to_clipboard: false,
@@ -78,11 +108,20 @@ let ENABLED_TOOLS = {
 // Tool metadata for UI display (with async behavior support)
 const TOOL_METADATA = {
   googleSearch: { name: 'Google Search', description: 'Real-time web search', async: false },
+  delegate_gemini4_agent: { name: 'Gemini 4 Agent', description: 'Delegate tasks to Hydrogen/Neon/Carbon/Argon or Antigravity background agents', async: true },
+  run_deep_research: { name: 'Deep Research', description: 'Autonomous cited web research via Deep Research Agent', async: true },
+  list_background_agents: { name: 'List Agents', description: 'List running and finished Gemini 4 background agent runs', async: false },
+  get_agent_result: { name: 'Agent Result', description: 'Fetch status and full output of a background agent run', async: false },
+  cancel_background_agent: { name: 'Cancel Agent', description: 'Cancel a running background agent task', async: false },
+  omarchy_system_info: { name: 'Omarchy Status', description: 'Inspect Hyprland workspaces, windows, monitors, GPU & Omarchy theme', async: false },
+  hyprland_control: { name: 'Hyprland Control', description: 'Switch workspaces, focus/move/fullscreen windows, launch apps', async: false },
+  omarchy_control: { name: 'Omarchy OS Control', description: 'Switch Omarchy theme, notify-send, launch Omarchy utilities', async: true },
+  omarchy_plugin_bridge: { name: 'Omarchy Plugins', description: 'Control facecam-lock, game-manager, monitor-play & theme-manager', async: false },
   send_email_to_shubharthak: { name: 'Send Email', description: 'Send messages with file attachments', async: true },
-  take_screenshot: { name: 'Take Screenshot', description: 'Capture screen', async: true },
-  copy_to_clipboard: { name: 'Copy to Clipboard', description: 'Copy text', async: true },
-  get_clipboard_text: { name: 'Get Clipboard', description: 'Read clipboard text', async: false },
-  paste_from_clipboard: { name: 'Paste Clipboard', description: 'Paste clipboard content', async: true },
+  take_screenshot: { name: 'Take Screenshot', description: 'Capture screen (grim/slurp on Wayland, scrot fallback)', async: true },
+  copy_to_clipboard: { name: 'Copy to Clipboard', description: 'Copy text (wl-copy on Wayland)', async: true },
+  get_clipboard_text: { name: 'Get Clipboard', description: 'Read clipboard text (wl-paste on Wayland)', async: false },
+  paste_from_clipboard: { name: 'Paste Clipboard', description: 'Paste clipboard content (wtype/ydotool on Wayland)', async: true },
   store_memory: { name: 'Store Memory', description: 'Save information', async: true },
   retrieve_memories: { name: 'Retrieve Memories', description: 'Recall stored info', async: false },
   clear_memories: { name: 'Clear Memories', description: 'Delete stored info', async: true },
@@ -95,12 +134,12 @@ const TOOL_METADATA = {
   delete_file: { name: 'Delete File', description: 'Delete files', async: true },
   open_url: { name: 'Open URL', description: 'Open websites in browser', async: true },
   generate_image: { name: 'Generate Image', description: 'AI image generation (Nano Banana)', async: true },
-  computer_use: { name: 'Computer Use', description: 'Control mouse & keyboard (POWERFUL)', async: true },
+  computer_use: { name: 'Computer Use', description: 'Control mouse & keyboard (ydotool/wtype on Wayland, xdotool fallback)', async: true },
   
   // Always enabled (internal tools)
   share_screen: { name: 'Share Screen', description: 'Share screen with Apsara', async: true },
   share_camera: { name: 'Share Camera', description: 'Share camera with Apsara', async: true },
-  change_theme: { name: 'Change Theme', description: 'Change UI theme', async: true }
+  change_theme: { name: 'Change Theme', description: 'Change UI theme (includes live Omarchy palette)', async: true }
 };
 
 // Tool order and async settings (can be customized by user)
@@ -151,6 +190,56 @@ function getAllTools() {
   });
 }
 
+// Load persisted user tool toggles if saved previously
+function loadPersistedToolConfig() {
+  try {
+    if (!fs.existsSync(TOOLS_CONFIG_PATH)) return;
+    const saved = JSON.parse(fs.readFileSync(TOOLS_CONFIG_PATH, 'utf8'));
+    if (saved.enabled && typeof saved.enabled === 'object') {
+      for (const [k, v] of Object.entries(saved.enabled)) {
+        if (k in ENABLED_TOOLS && typeof v === 'boolean') ENABLED_TOOLS[k] = v;
+      }
+    }
+    if (Array.isArray(saved.order)) {
+      toolOrder = saved.order.filter((k) => k in ENABLED_TOOLS);
+    }
+    if (saved.asyncSettings && typeof saved.asyncSettings === 'object') {
+      for (const [k, v] of Object.entries(saved.asyncSettings)) {
+        if (k in ENABLED_TOOLS && typeof v === 'boolean') toolAsyncSettings[k] = v;
+      }
+    }
+    if (saved.imageModel === 'flash' || saved.imageModel === 'pro') {
+      imageGenerationModel = saved.imageModel;
+    }
+  } catch {
+    // Ignore corrupted config
+  }
+}
+
+function persistToolConfig() {
+  try {
+    fs.mkdirSync(path.dirname(TOOLS_CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(
+      TOOLS_CONFIG_PATH,
+      JSON.stringify(
+        {
+          enabled: ENABLED_TOOLS,
+          order: toolOrder,
+          asyncSettings: toolAsyncSettings,
+          imageModel: imageGenerationModel,
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+  } catch {
+    // Best-effort persistence
+  }
+}
+
+loadPersistedToolConfig();
+
 /**
  * Update tool order
  * @param {Array} newOrder - New order of tool IDs
@@ -166,6 +255,7 @@ function setToolOrder(newOrder) {
   
   toolOrder = newOrder;
   debugLog('tools', '🔧 Updated tool order:', toolOrder);
+  persistToolConfig();
   
   return getAllTools();
 }
@@ -185,6 +275,7 @@ function setToolAsyncSettings(asyncSettings) {
   
   toolAsyncSettings = { ...toolAsyncSettings, ...asyncSettings };
   debugLog('tools', '🔧 Updated tool async settings:', toolAsyncSettings);
+  persistToolConfig();
   
   return getAllTools();
 }
@@ -209,6 +300,7 @@ function setImageGenerationModel(model) {
   
   imageGenerationModel = model;
   debugLog('tools', `🎨 Image generation model set to: ${model}`);
+  persistToolConfig();
   
   return imageGenerationModel;
 }
@@ -229,6 +321,7 @@ function setEnabledTools(newConfig) {
   // Update configuration
   ENABLED_TOOLS = { ...ENABLED_TOOLS, ...newConfig };
   debugLog('tools', '🔧 Updated ENABLED_TOOLS:', ENABLED_TOOLS);
+  persistToolConfig();
   
   return { ...ENABLED_TOOLS };
 }
@@ -380,8 +473,8 @@ async function takeScreenshot(returnImage = false) {
     
     let command;
     if (platform === 'linux') {
-      // Use scrot or gnome-screenshot on Linux
-      command = `gnome-screenshot -f ${screenshotPath} 2>/dev/null || scrot ${screenshotPath}`;
+      const linuxShot = await captureScreenshotLinux(screenshotPath);
+      if (!linuxShot.success) return linuxShot;
     } else if (platform === 'darwin') {
       // macOS
       command = `screencapture -x ${screenshotPath}`;
@@ -402,7 +495,9 @@ async function takeScreenshot(returnImage = false) {
       return { success: false, error: 'Unsupported platform' };
     }
 
-    await execAsync(command);
+    if (command) {
+      await execAsync(command);
+    }
     
     // Read the screenshot file
     if (fs.existsSync(screenshotPath)) {
@@ -455,8 +550,9 @@ async function copyToClipboard(text) {
     
     let command;
     if (platform === 'linux') {
-      // Use xclip or xsel on Linux
-      command = `echo "${text.replace(/"/g, '\\"')}" | xclip -selection clipboard 2>/dev/null || echo "${text.replace(/"/g, '\\"')}" | xsel --clipboard`;
+      const res = await copyClipboardLinux(text);
+      if (res.success) debugLog('clipboard', '✅ Text copied to clipboard');
+      return res;
     } else if (platform === 'darwin') {
       // macOS
       command = `echo "${text.replace(/"/g, '\\"')}" | pbcopy`;
@@ -486,7 +582,9 @@ async function getClipboardText() {
     
     let command;
     if (platform === 'linux') {
-      command = 'xclip -selection clipboard -o 2>/dev/null || xsel --clipboard';
+      const res = await getClipboardLinux();
+      if (res.success) debugLog('clipboard', '✅ Retrieved clipboard text');
+      return res;
     } else if (platform === 'darwin') {
       command = 'pbpaste';
     } else if (platform === 'win32') {
@@ -514,8 +612,9 @@ async function pasteFromClipboard() {
     
     let command;
     if (platform === 'linux') {
-      // Use xdotool to simulate Ctrl+V
-      command = 'xdotool key ctrl+v';
+      const res = await pasteClipboardLinux();
+      if (res.success) debugLog('clipboard', '✅ Paste command executed');
+      return res;
     } else if (platform === 'darwin') {
       // macOS - use AppleScript to simulate Cmd+V
       command = 'osascript -e \'tell application "System Events" to keystroke "v" using command down\'';
@@ -1140,7 +1239,7 @@ async function shareCamera(resolution = null) {
   }
 }
 
-`x`/**
+/**
  * Computer Use - Control mouse and keyboard using coordinates
  * SAFETY: This is a POWERFUL tool. Use with extreme care.
  * @param {string} action - Action to perform: 'click', 'double_click', 'right_click', 'type', 'key', 'scroll', 'move'
@@ -1188,38 +1287,7 @@ async function computerUse(action, x = null, y = null, text = null, key = null, 
     
     switch (platform) {
       case 'linux':
-        // Linux uses xdotool
-        switch (action) {
-          case 'click':
-            command = `xdotool mousemove ${x} ${y} click 1`;
-            break;
-          case 'double_click':
-            command = `xdotool mousemove ${x} ${y} click --repeat 2 1`;
-            break;
-          case 'right_click':
-            command = `xdotool mousemove ${x} ${y} click 3`;
-            break;
-          case 'move':
-            command = `xdotool mousemove ${x} ${y}`;
-            break;
-          case 'type':
-            if (!text) return { success: false, error: 'Text is required for type action' };
-            // Escape special characters for shell
-            const escapedText = text.replace(/'/g, "'\\''");
-            command = `xdotool type --delay 50 '${escapedText}'`;
-            break;
-          case 'key':
-            if (!key) return { success: false, error: 'Key is required for key action' };
-            command = `xdotool key ${key}`;
-            break;
-          case 'scroll':
-            if (!direction) return { success: false, error: 'Direction (up/down) is required for scroll' };
-            const scrollButton = direction === 'up' ? '4' : '5';
-            const scrollAmount = Math.floor(amount / 15) || 3; // Convert pixels to scroll clicks
-            command = `xdotool click --repeat ${scrollAmount} ${scrollButton}`;
-            break;
-        }
-        break;
+        return await computerUseLinux(action, x, y, text, key, direction, amount);
       
       case 'darwin':
         // macOS uses cliclick (needs to be installed: brew install cliclick)
@@ -1369,7 +1437,7 @@ async function changeTheme(theme) {
     // This tool sends a message to the frontend to change the theme
     
     const availableThemes = [
-      'light', 'dark', 'nightly', 'dracula', 'monokai', 'nord', 'solarized-light', 'solarized-dark'
+      'omarchy', 'light', 'dark', 'nightly', 'dracula', 'monokai', 'nord', 'solarized-light', 'solarized-dark'
     ];
     
     if (!theme) {
@@ -1430,8 +1498,8 @@ async function generateImage(prompt, model, aspectRatio = '1:1', imageSize = '1K
     
     const selectedModel = modelMap[model] || modelMap[imageGenerationModel];
     
-    // Initialize Google GenAI with IMAGE_API_KEY (falls back to GEMINI_API_KEY, then GOOGLE_API_KEY)
-    const apiKey = process.env.IMAGE_API_KEY || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+    // Initialize Google GenAI with IMAGE_API_KEY (falls back to GEMINI_API_KEY / ~/.config/apsara-widget/env)
+    const apiKey = process.env.IMAGE_API_KEY || resolveGeminiApiKey('IMAGE_API_KEY');
     if (!apiKey) {
       return { success: false, error: 'IMAGE_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY not found in environment' };
     }
@@ -1584,9 +1652,7 @@ function getMimeType(filename) {
  * Helper to add behavior to function declaration
  */
 function addBehavior(declaration, toolId) {
-  if (toolAsyncSettings[toolId]) {
-    declaration.behavior = 'NON_BLOCKING';
-  }
+  declaration.behavior = toolAsyncSettings[toolId] ? 'NON_BLOCKING' : 'BLOCKING';
   return declaration;
 }
 
@@ -1957,17 +2023,160 @@ function getToolDeclarations() {
     }, 'share_camera'));
   }
 
+  if (ENABLED_TOOLS.delegate_gemini4_agent) {
+    functionDeclarations.push(addBehavior({
+      name: 'delegate_gemini4_agent',
+      description: 'Launch an asynchronous Gemini 4 background agent (gemini-4-hydrogen, gemini-4-neon, gemini-4-carbon, gemini-4-argon, or antigravity-preview-09-2026) for heavy coding, architecture, debugging, or multi-step reasoning without pausing voice conversation. Returns task ID immediately.',
+      parameters: {
+        type: 'object',
+        properties: {
+          prompt: { type: 'string', description: 'Detailed task description for the background Gemini 4 model/agent' },
+          model: {
+            type: 'string',
+            enum: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'antigravity-preview-09-2026'],
+            description: 'Target Gemini 4 model or managed Antigravity agent (defaults to gemini-4-hydrogen)'
+          },
+          thinkingLevel: {
+            type: 'string',
+            enum: ['low', 'medium', 'high', 'xhigh'],
+            description: 'Thinking depth for Gemini 4 models (default: high)'
+          }
+        },
+        required: ['prompt']
+      }
+    }, 'delegate_gemini4_agent'));
+  }
+
+  if (ENABLED_TOOLS.run_deep_research) {
+    functionDeclarations.push(addBehavior({
+      name: 'run_deep_research',
+      description: 'Start a background Gemini Deep Research Agent (deep-research-preview-04-2026) run to autonomously search the web, synthesize sources, and compile a cited report.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Research topic or question' }
+        },
+        required: ['query']
+      }
+    }, 'run_deep_research'));
+  }
+
+  if (ENABLED_TOOLS.list_background_agents) {
+    functionDeclarations.push(addBehavior({
+      name: 'list_background_agents',
+      description: 'List active, queued, and completed Gemini 4 background agent tasks and their status.',
+      parameters: { type: 'object', properties: {} }
+    }, 'list_background_agents'));
+  }
+
+  if (ENABLED_TOOLS.get_agent_result) {
+    functionDeclarations.push(addBehavior({
+      name: 'get_agent_result',
+      description: 'Retrieve the full status, thought summary, and output of a Gemini 4 background agent by task ID.',
+      parameters: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string', description: 'Background agent task ID (e.g. agt_...)' }
+        },
+        required: ['taskId']
+      }
+    }, 'get_agent_result'));
+  }
+
+  if (ENABLED_TOOLS.cancel_background_agent) {
+    functionDeclarations.push(addBehavior({
+      name: 'cancel_background_agent',
+      description: 'Cancel a running Gemini 4 background agent task.',
+      parameters: {
+        type: 'object',
+        properties: {
+          taskId: { type: 'string', description: 'Background agent task ID to cancel' }
+        },
+        required: ['taskId']
+      }
+    }, 'cancel_background_agent'));
+  }
+
+  if (ENABLED_TOOLS.omarchy_system_info) {
+    functionDeclarations.push(addBehavior({
+      name: 'omarchy_system_info',
+      description: 'Inspect Omarchy Linux & Hyprland state: active window, open clients, workspaces, monitors, GPU/NVIDIA info, current Omarchy theme palette, and available tools.',
+      parameters: { type: 'object', properties: {} }
+    }, 'omarchy_system_info'));
+  }
+
+  if (ENABLED_TOOLS.hyprland_control) {
+    functionDeclarations.push(addBehavior({
+      name: 'hyprland_control',
+      description: 'Control Hyprland window manager: switch workspace, focus window, toggle fullscreen/floating, close active window, move window to workspace, take region screenshot, or launch an application.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['switch_workspace', 'move_to_workspace', 'focus_window', 'toggle_floating', 'fullscreen', 'close_window', 'exec', 'reload'],
+            description: 'Hyprland action to perform'
+          },
+          target: { type: 'string', description: 'Workspace number/name, window class/title/address, or command to exec' }
+        },
+        required: ['action']
+      }
+    }, 'hyprland_control'));
+  }
+
+  if (ENABLED_TOOLS.omarchy_control) {
+    functionDeclarations.push(addBehavior({
+      name: 'omarchy_control',
+      description: 'Control Omarchy OS utilities: inspect/switch OS theme (omarchy theme set), list themes, send desktop notifications (notify), or launch Omarchy workflows.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['get_theme', 'list_themes', 'set_theme', 'notify', 'launch'],
+            description: 'Omarchy OS action'
+          },
+          theme: { type: 'string', description: 'Omarchy theme name when action=set_theme' },
+          title: { type: 'string', description: 'Notification title when action=notify' },
+          body: { type: 'string', description: 'Notification body when action=notify' },
+          target: { type: 'string', description: 'App/target name when action=launch' }
+        },
+        required: ['action']
+      }
+    }, 'omarchy_control'));
+  }
+
+  if (ENABLED_TOOLS.omarchy_plugin_bridge) {
+    functionDeclarations.push(addBehavior({
+      name: 'omarchy_plugin_bridge',
+      description: 'Control Shubharthak\'s installed Omarchy ecosystem plugins (`facecam-lock`, `game-manager`, `monitor-play`, `theme-manager`) via their native CLI APIs.',
+      parameters: {
+        type: 'object',
+        properties: {
+          plugin: {
+            type: 'string',
+            enum: ['facecam-lock', 'game-manager', 'monitor-play', 'theme-manager'],
+            description: 'Target Omarchy plugin'
+          },
+          command: { type: 'string', description: 'API subcommand (e.g. "get", "status", "toggle", "apply", "list")' },
+          payload: { type: 'object', description: 'Optional JSON payload for the plugin API command' }
+        },
+        required: ['plugin', 'command']
+      }
+    }, 'omarchy_plugin_bridge'));
+  }
+
   if (ENABLED_TOOLS.change_theme) {
     functionDeclarations.push(addBehavior({
       name: 'change_theme',
-      description: 'Change the UI theme/appearance. Use when user asks to change theme, switch themes, or make UI darker/lighter. Available themes: light (white/clean), dark (dark gray), nightly (navy blue), dracula (purple/pink), monokai (yellow/green on dark), nord (blue/teal arctic), solarized-light (warm beige), solarized-dark (dark blue).',
+      description: 'Change the UI theme/appearance. Available themes: omarchy (live Omarchy OS theme sync), light, dark, nightly, dracula, monokai, nord, solarized-light, solarized-dark.',
       parameters: {
         type: 'object',
         properties: {
           theme: { 
             type: 'string',
-            enum: ['light', 'dark', 'nightly', 'dracula', 'monokai', 'nord', 'solarized-light', 'solarized-dark'],
-            description: 'Theme name to switch to. Examples: "dark" for dark mode, "dracula" for purple theme, "nightly" for navy blue, "nord" for arctic blue.' 
+            enum: ['omarchy', 'light', 'dark', 'nightly', 'dracula', 'monokai', 'nord', 'solarized-light', 'solarized-dark'],
+            description: 'Theme name to switch to (use "omarchy" to match Omarchy OS live theme).' 
           }
         },
         required: ['theme']
@@ -2061,6 +2270,73 @@ async function executeTool(functionName, args) {
       case 'computer_use':
         return await computerUse(args.action, args.x, args.y, args.text, args.key, args.direction, args.amount);
       
+      case 'delegate_gemini4_agent': {
+        const task = await runBackgroundAgent({
+          model: args.model || 'gemini-4-hydrogen',
+          prompt: args.prompt,
+          thinkingLevel: args.thinkingLevel || 'high',
+          source: 'live-tool',
+        });
+        return {
+          success: true,
+          taskId: task.id,
+          model: task.model,
+          status: task.status,
+          message: `Started ${task.modelLabel} background task (${task.id}). You will be notified automatically when it finishes.`,
+        };
+      }
+
+      case 'run_deep_research': {
+        const task = await runBackgroundAgent({
+          model: 'deep-research-preview-04-2026',
+          prompt: args.query,
+          source: 'live-tool',
+        });
+        return {
+          success: true,
+          taskId: task.id,
+          model: task.model,
+          status: task.status,
+          message: `Deep Research started (${task.id}). Keep talking normally; results will arrive when synthesis completes.`,
+        };
+      }
+
+      case 'list_background_agents':
+        return {
+          success: true,
+          agents: listAgents().map((a) => ({
+            id: a.id,
+            model: a.model,
+            modelLabel: a.modelLabel,
+            status: a.status,
+            prompt: a.prompt.slice(0, 140),
+            updatedAt: a.updatedAt,
+          })),
+        };
+
+      case 'get_agent_result': {
+        const task = await getAgentStatus(args.taskId, { refresh: true });
+        if (!task) return { success: false, error: `Unknown agent task: ${args.taskId}` };
+        return { success: true, agent: task };
+      }
+
+      case 'cancel_background_agent': {
+        const cancelled = await cancelAgent(args.taskId);
+        return { success: true, agent: cancelled };
+      }
+
+      case 'omarchy_system_info':
+        return await getOmarchySystemInfo();
+
+      case 'hyprland_control':
+        return await hyprlandControl(args.action, args.target);
+
+      case 'omarchy_control':
+        return await omarchyControl(args.action, args);
+
+      case 'omarchy_plugin_bridge':
+        return await omarchyPluginBridge(args.plugin, args.command, args.payload);
+
       case 'share_screen':
         return await shareScreen(args.resolution);
       

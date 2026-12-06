@@ -1,0 +1,479 @@
+/* SiriRobotCore — Apple Siri plasma aura + Shubharthak Pixel Robot */
+
+.siri-robot-core {
+  --sr-size: 54px;
+  --mouth-level: 0.4;
+  --sr-accent-1: #38bdf8;
+  --sr-accent-2: #a855f7;
+  --sr-accent-3: #ec4899;
+
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--sr-size);
+  height: var(--sr-size);
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  outline: none;
+  transform: translateZ(0);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.siri-robot-core:hover {
+  transform: scale(1.06);
+}
+
+.siri-robot-core:active {
+  transform: scale(0.95);
+}
+
+.siri-robot-core:focus-visible {
+  box-shadow: 0 0 0 2px #0f172a, 0 0 0 4px var(--sr-accent-1);
+}
+
+/* State Color Palettes */
+.siri-robot-core.state-listening {
+  --sr-accent-1: #22d3ee;
+  --sr-accent-2: #34d399;
+  --sr-accent-3: #6366f1;
+}
+
+.siri-robot-core.state-speaking {
+  --sr-accent-1: #38bdf8;
+  --sr-accent-2: #ec4899;
+  --sr-accent-3: #a855f7;
+}
+
+.siri-robot-core.state-thinking {
+  --sr-accent-1: #facc15;
+  --sr-accent-2: #a855f7;
+  --sr-accent-3: #38bdf8;
+}
+
+.siri-robot-core.state-muted {
+  --sr-accent-1: #94a3b8;
+  --sr-accent-2: #64748b;
+  --sr-accent-3: #475569;
+}
+
+.siri-robot-core.state-disconnected {
+  --sr-accent-1: #64748b;
+  --sr-accent-2: #475569;
+  --sr-accent-3: #334155;
+}
+
+/* Iridescent Siri Spinning Conic Ring & Soft Halo */
+.siri-plasma-ring {
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    var(--sr-accent-1),
+    var(--sr-accent-2),
+    var(--sr-accent-3),
+    var(--sr-accent-1)
+  );
+  opacity: 0.75;
+  filter: blur(1px);
+  animation: siri-spin 6s linear infinite;
+  pointer-events: none;
+}
+
+.siri-plasma-glow {
+  position: absolute;
+  inset: -6px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--sr-accent-1) 42%, transparent) 0%,
+    color-mix(in srgb, var(--sr-accent-2) 22%, transparent) 52%,
+    transparent 74%
+  );
+  opacity: 0.55;
+  transition: opacity 0.28s ease, transform 0.28s ease;
+  pointer-events: none;
+}
+
+.siri-robot-core.state-speaking .siri-plasma-ring {
+  opacity: 1;
+  animation-duration: 2.2s;
+}
+
+.siri-robot-core.state-listening .siri-plasma-ring {
+  opacity: 0.95;
+  animation-duration: 3.1s;
+}
+
+.siri-robot-core.state-thinking .siri-plasma-ring {
+  opacity: 0.95;
+  animation-duration: 1.8s;
+}
+
+.siri-robot-core.state-speaking .siri-plasma-glow,
+.siri-robot-core.state-listening .siri-plasma-glow {
+  opacity: 0.92;
+  transform: scale(1.1);
+}
+
+.siri-wave-canvas {
+  position: absolute;
+  inset: -6px;
+  width: calc(var(--sr-size) + 12px);
+  height: calc(var(--sr-size) + 12px);
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Frosted Inner Lens enclosing the Pixel Robot */
+.siri-glass-lens {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--sr-size) - 6px);
+  height: calc(var(--sr-size) - 6px);
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 32% 28%,
+    rgba(30, 41, 59, 0.96),
+    rgba(9, 13, 24, 0.98)
+  );
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    inset 0 2px 6px rgba(255, 255, 255, 0.12),
+    inset 0 -4px 10px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+
+/* ==================== Pixel Robot Core (from mysecondwebsite) ==================== */
+
+.sr-robot {
+  position: relative;
+  width: 34px;
+  height: 40px;
+  transform-origin: center bottom;
+  transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+  animation: sr-idle-bob 3.2s ease-in-out infinite;
+}
+
+.siri-robot-core.state-disconnected .sr-robot {
+  opacity: 0.65;
+  animation: none;
+}
+
+/* Antenna */
+.sr-antenna {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 2px;
+  height: 6px;
+  margin-left: -1px;
+  background: #cbd5e1;
+  border-radius: 2px;
+}
+
+.sr-antenna-tip {
+  position: absolute;
+  top: -4px;
+  left: -2.5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sr-accent-1);
+  box-shadow: 0 0 8px var(--sr-accent-1);
+  animation: sr-antenna-pulse 2.2s ease-in-out infinite;
+}
+
+/* Ears */
+.sr-ear {
+  position: absolute;
+  top: 11px;
+  width: 4px;
+  height: 9px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #94a3b8, #475569);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.sr-ear-left {
+  left: 1px;
+}
+
+.sr-ear-right {
+  right: 1px;
+}
+
+/* Head */
+.sr-head {
+  position: absolute;
+  top: 6px;
+  left: 5px;
+  width: 24px;
+  height: 18px;
+  border-radius: 6px;
+  background: linear-gradient(160deg, #e2e8f0, #94a3b8);
+  border: 1.5px solid rgba(255, 255, 255, 0.45);
+  box-shadow: inset 0 -2px 3px rgba(15, 23, 42, 0.25);
+  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2.5px;
+}
+
+.sr-eyes {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.sr-eye {
+  width: 4.5px;
+  height: 5px;
+  border-radius: 2px;
+  background: var(--sr-accent-1);
+  box-shadow: 0 0 5px var(--sr-accent-1);
+  animation: sr-blink 4.4s infinite;
+  transform-origin: center;
+}
+
+.sr-robot.pose-thinking .sr-eye {
+  background: #facc15;
+  box-shadow: 0 0 6px #facc15;
+  animation: sr-thinking-scan 0.9s ease-in-out infinite alternate;
+}
+
+.sr-robot.pose-shh .sr-eye {
+  height: 2px;
+  opacity: 0.7;
+}
+
+/* 3-bar speaking mouth */
+.sr-mouth {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 5px;
+}
+
+.sr-mouth-bar {
+  width: 2.5px;
+  height: 2px;
+  border-radius: 2px;
+  background: #0f172a;
+  transition: height 0.08s ease, background-color 0.2s ease;
+}
+
+.sr-robot.pose-speaking .sr-mouth-bar {
+  background: var(--sr-accent-3);
+  height: calc(2px + 3.5px * var(--mouth-level));
+  animation: sr-speak-bars 0.38s ease-in-out infinite alternate;
+}
+
+.sr-robot.pose-speaking .sr-bar-2 {
+  animation-delay: 0.12s;
+  height: calc(3px + 4px * var(--mouth-level));
+}
+
+.sr-robot.pose-speaking .sr-bar-3 {
+  animation-delay: 0.24s;
+}
+
+/* Body */
+.sr-body {
+  position: absolute;
+  top: 25px;
+  left: 8px;
+  width: 18px;
+  height: 12px;
+  border-radius: 4px 4px 6px 6px;
+  background: linear-gradient(180deg, #64748b, #334155);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sr-body-core {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sr-accent-2);
+  box-shadow: 0 0 6px var(--sr-accent-2);
+}
+
+/* Arms */
+.sr-arm {
+  position: absolute;
+  top: 26px;
+  width: 4px;
+  height: 10px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #cbd5e1, #64748b);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  transform-origin: top center;
+  transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.sr-arm-left {
+  left: 3px;
+}
+
+.sr-arm-right {
+  right: 3px;
+}
+
+/* Expressive Poses (inspired directly by mysecondwebsite PixelRobot poses) */
+.sr-robot.pose-listen .sr-head {
+  transform: rotate(-8deg) translateY(-0.5px);
+}
+
+.sr-robot.pose-listen .sr-arm-left {
+  transform: rotate(-118deg) translate(-1px, -2px);
+}
+
+.sr-robot.pose-speaking {
+  animation: sr-speaking-bounce 0.55s ease-in-out infinite alternate;
+}
+
+.sr-robot.pose-speaking .sr-arm-left {
+  animation: sr-arm-gesture-l 0.7s ease-in-out infinite alternate;
+}
+
+.sr-robot.pose-speaking .sr-arm-right {
+  animation: sr-arm-gesture-r 0.7s ease-in-out infinite alternate;
+}
+
+.sr-robot.pose-thinking .sr-head {
+  transform: rotate(7deg);
+}
+
+.sr-robot.pose-thinking .sr-arm-right {
+  transform: rotate(-105deg) translateY(-1px);
+}
+
+.sr-robot.pose-wave .sr-arm-right,
+.sr-robot.pose-goodbye .sr-arm-right {
+  animation: sr-wave-hand 0.55s ease-in-out infinite alternate;
+}
+
+.sr-robot.pose-shh .sr-arm-right {
+  transform: rotate(-115deg) translate(-2px, -2px);
+}
+
+/* Keyframes */
+@keyframes siri-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes sr-idle-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-1.5px);
+  }
+}
+
+@keyframes sr-antenna-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 1;
+  }
+}
+
+@keyframes sr-blink {
+  0%,
+  93%,
+  100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.14);
+  }
+}
+
+@keyframes sr-thinking-scan {
+  from {
+    transform: translateX(-1px);
+  }
+  to {
+    transform: translateX(1px);
+  }
+}
+
+@keyframes sr-speak-bars {
+  from {
+    transform: scaleY(0.75);
+  }
+  to {
+    transform: scaleY(1.25);
+  }
+}
+
+@keyframes sr-speaking-bounce {
+  from {
+    transform: translateY(0) scaleY(1);
+  }
+  to {
+    transform: translateY(-2px) scaleY(1.03);
+  }
+}
+
+@keyframes sr-arm-gesture-l {
+  from {
+    transform: rotate(10deg);
+  }
+  to {
+    transform: rotate(38deg);
+  }
+}
+
+@keyframes sr-arm-gesture-r {
+  from {
+    transform: rotate(-10deg);
+  }
+  to {
+    transform: rotate(-38deg);
+  }
+}
+
+@keyframes sr-wave-hand {
+  from {
+    transform: rotate(-125deg);
+  }
+  to {
+    transform: rotate(-155deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .siri-plasma-ring,
+  .sr-robot,
+  .sr-antenna-tip,
+  .sr-eye,
+  .sr-mouth-bar,
+  .sr-arm {
+    animation: none !important;
+    transition: none !important;
+  }
+}

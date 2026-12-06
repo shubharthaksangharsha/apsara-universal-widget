@@ -22,7 +22,7 @@
   "test": "react-scripts test",
   "eject": "react-scripts eject",
 
-  "electron": "concurrently --kill-others \"cross-env BROWSER=none PORT=3001 npm start\" \"wait-on http://localhost:3001 && electron . --no-sandbox\"",
+  "electron": "concurrently --kill-others \"cross-env BROWSER=none PORT=3001 npm start\" \"wait-on http://localhost:3001 && electron . --ozone-platform-hint=auto --enable-features=WebRTCPipeWireCapturer\"",
 
   "electron-build": "npm run build && electron-builder",
   "pack": "electron-builder --dir",

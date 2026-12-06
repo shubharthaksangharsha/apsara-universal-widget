@@ -1173,3 +1173,91 @@
 .apsara-widget.theme-solarized-dark .tools-button:hover {
     background: #2aa198;
 }
+
+/* ==================== OMARCHY OS LIVE THEME ==================== */
+.apsara-widget.theme-omarchy {
+    --omarchy-bg: rgba(20, 24, 34, 0.92);
+    --omarchy-surface: rgba(30, 36, 52, 0.94);
+    --omarchy-fg: #e6edf3;
+    --omarchy-accent: #7aa2f7;
+    --omarchy-accent-soft: rgba(122, 162, 247, 0.2);
+    --omarchy-border: rgba(122, 162, 247, 0.32);
+    --omarchy-radius: 14px;
+}
+
+.apsara-widget.theme-omarchy .widget-panel {
+    background: var(--omarchy-bg);
+    color: var(--omarchy-fg);
+    border: 1px solid var(--omarchy-border);
+    box-shadow: 0 10px 34px rgba(0, 0, 0, 0.45);
+}
+
+.apsara-widget.theme-omarchy .widget-text,
+.apsara-widget.theme-omarchy .widget-model-chip {
+    color: var(--omarchy-fg);
+}
+
+.apsara-widget.theme-omarchy .widget-model-chip {
+    background: var(--omarchy-accent-soft);
+    color: var(--omarchy-accent);
+}
+
+.apsara-widget.theme-omarchy .mute-button svg,
+.apsara-widget.theme-omarchy .screen-share-button svg,
+.apsara-widget.theme-omarchy .camera-button svg,
+.apsara-widget.theme-omarchy .text-toggle-button svg,
+.apsara-widget.theme-omarchy .live-agents-button svg,
+.apsara-widget.theme-omarchy .tools-button svg,
+.apsara-widget.theme-omarchy .settings-button svg,
+.apsara-widget.theme-omarchy .resolution-selector-btn svg,
+.apsara-widget.theme-omarchy .camera-resolution-selector-btn svg {
+    stroke: var(--omarchy-fg);
+}
+
+.apsara-widget.theme-omarchy .live-agents-button,
+.apsara-widget.theme-omarchy .tools-button,
+.apsara-widget.theme-omarchy .settings-button {
+    color: var(--omarchy-fg);
+}
+
+.apsara-widget.theme-omarchy .live-agents-button.active,
+.apsara-widget.theme-omarchy .live-agents-button.has-running,
+.apsara-widget.theme-omarchy .text-toggle-button.active {
+    background: var(--omarchy-accent-soft);
+    color: var(--omarchy-accent);
+}
+
+.apsara-widget.theme-omarchy .theme-selector-panel,
+.apsara-widget.theme-omarchy .tools-selector-panel,
+.apsara-widget.theme-omarchy .live-agents-panel,
+.apsara-widget.theme-omarchy .resolution-menu,
+.apsara-widget.theme-omarchy .camera-resolution-menu,
+.apsara-widget.theme-omarchy .quick-text-bar,
+.apsara-widget.theme-omarchy .activity-pill {
+    background: var(--omarchy-surface);
+    color: var(--omarchy-fg);
+    border-color: var(--omarchy-border);
+    border-radius: var(--omarchy-radius);
+}
+
+.apsara-widget.theme-omarchy .button-container button,
+.apsara-widget.theme-omarchy .choice-chip,
+.apsara-widget.theme-omarchy .setting-select,
+.apsara-widget.theme-omarchy .agent-prompt-input {
+    background: var(--omarchy-bg);
+    color: var(--omarchy-fg);
+    border-color: var(--omarchy-border);
+}
+
+.apsara-widget.theme-omarchy .button-container button.active,
+.apsara-widget.theme-omarchy .choice-chip.active,
+.apsara-widget.theme-omarchy .panel-tab.active,
+.apsara-widget.theme-omarchy .quick-text-send {
+    background: var(--omarchy-accent);
+    color: #0b101b;
+    border-color: var(--omarchy-accent);
+}
+
+.apsara-widget.theme-omarchy .tools-selector-panel .tool-item:hover {
+    background: var(--omarchy-accent-soft);
+}

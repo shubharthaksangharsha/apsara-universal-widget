@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve repository / plugin root safely
+SCRIPT_PATH="$(readlink -f "$0")"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
+
+REPO_DIR=""
+if [[ -f "$SCRIPT_DIR/../backend/server.js" ]]; then
+  REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+elif [[ -f "$HOME/.config/apsara-widget/repo-path" ]]; then
+  CANDIDATE="$(cat "$HOME/.config/apsara-widget/repo-path" 2>/dev/null || true)"
+  if [[ -n "$CANDIDATE" && -f "$CANDIDATE/backend/server.js" ]]; then
+    REPO_DIR="$CANDIDATE"
+  fi
+elif [[ -f "$HOME/apsara-universal-widget/backend/server.js" ]]; then
+  REPO_DIR="$HOME/apsara-universal-widget"
+fi
+
+PLUGIN_DIR="$HOME/.config/omarchy/plugins/apsara.widget"
+CTL_SCRIPT=""
+if [[ -f "$PLUGIN_DIR/apsara_ctl.py" ]]; then
+  CTL_SCRIPT="$PLUGIN_DIR/apsara_ctl.py"
+elif [[ -n "$REPO_DIR" && -f "$REPO_DIR/apsara_ctl.py" ]]; then
+  CTL_SCRIPT="$REPO_DIR/apsara_ctl.py"
+fi
+
+PORT="${APSARA_BACKEND_PORT:-3000}"
+PID_FILE="/tmp/apsara-widget-backend.pid"
+LOG_FILE="/tmp/apsara-widget-backend.log"
+
+backend_healthy() {
+  curl --noproxy '*' -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1
+}
+
+ensure_backend() {
+  if backend_healthy; then
+    return 0
+  fi
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files apsara-widget-backend.service >/dev/null 2>&1; then
+    systemctl --user start apsara-widget-backend.service >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do
+      if backend_healthy; then
+        return 0
+      fi
+      sleep 0.25
+    done
+  fi
+
+  if [[ -n "$REPO_DIR" && -f "$REPO_DIR/backend/server.js" ]]; then
+    if [[ -f "$HOME/.config/apsara-widget/env" ]]; then
+      set -a
+      # shellcheck disable=SC1090
+      source "$HOME/.config/apsara-widget/env" || true
+      set +a
+    fi
+    nohup node "$REPO_DIR/backend/server.js" >"$LOG_FILE" 2>&1 &
+    echo $! >"$PID_FILE"
+    for _ in $(seq 1 20); do
+      if backend_healthy; then
+        return 0
+      fi
+      sleep 0.25
+    done
+  fi
+  return 1
+}
+
+stop_backend() {
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet apsara-widget-backend.service 2>/dev/null; then
+    systemctl --user stop apsara-widget-backend.service
+  fi
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE" || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" || true
+    fi
+    rm -f "$PID_FILE"
+  fi
+}
+
+cmd="${1:-toggle}"
+shift || true
+
+case "$cmd" in
+  toggle)
+    ensure_backend >/dev/null 2>&1 || true
+    if command -v omarchy-shell >/dev/null 2>&1; then
+      exec omarchy-shell shell toggle apsara.widget "${1:-{}}"
+    elif [[ -n "$REPO_DIR" ]]; then
+      exec "$0" web
+    else
+      echo "omarchy-shell is not running" >&2
+      exit 1
+    fi
+    ;;
+
+  open)
+    ensure_backend >/dev/null 2>&1 || true
+    if command -v omarchy-shell >/dev/null 2>&1; then
+      exec omarchy-shell shell summon apsara.widget "${1:-{}}"
+    elif [[ -n "$REPO_DIR" ]]; then
+      exec "$0" web
+    else
+      echo "omarchy-shell is not running" >&2
+      exit 1
+    fi
+    ;;
+
+  close)
+    if command -v omarchy-shell >/dev/null 2>&1; then
+      exec omarchy-shell shell hide apsara.widget
+    fi
+    ;;
+
+  api)
+    if [[ -z "$CTL_SCRIPT" ]]; then
+      echo '{"ok":false,"error":"apsara_ctl.py not found"}' >&2
+      exit 1
+    fi
+    ensure_backend >/dev/null 2>&1 || true
+    exec python3 "$CTL_SCRIPT" api "$@"
+    ;;
+
+  backend-start)
+    ensure_backend
+    echo "Apsara backend healthy on port ${PORT}"
+    ;;
+
+  backend-stop)
+    stop_backend
+    echo "Apsara backend stopped"
+    ;;
+
+  backend-status)
+    if backend_healthy; then
+      curl -s "http://127.0.0.1:${PORT}/health"
+      echo ""
+    else
+      echo '{"status":"offline"}'
+      exit 1
+    fi
+    ;;
+
+  backend-logs)
+    if command -v journalctl >/dev/null 2>&1 && systemctl --user is-active --quiet apsara-widget-backend.service 2>/dev/null; then
+      exec journalctl --user -u apsara-widget-backend.service -f
+    else
+      exec tail -n 100 -f "$LOG_FILE"
+    fi
+    ;;
+
+  web)
+    if [[ -z "$REPO_DIR" ]]; then
+      echo "Apsara repository directory not found" >&2
+      exit 1
+    fi
+    exec bash "$REPO_DIR/run-all.sh"
+    ;;
+
+  electron)
+    if [[ -z "$REPO_DIR" ]]; then
+      echo "Apsara repository directory not found" >&2
+      exit 1
+    fi
+    ensure_backend >/dev/null 2>&1 || true
+    cd "$REPO_DIR/apsara-widget-app"
+    exec npm run electron
+    ;;
+
+  help|-h|--help)
+    cat <<'EOF'
+Usage: apsara-widget [command]
+
+Commands:
+  toggle (default)       Ensure backend & toggle native Omarchy overlay
+  open | close           Open or close the Omarchy overlay
+  api <subcommand>       JSON CLI (tools, status, ask, agent, live, omarchy)
+  backend-start          Start Apsara Node backend (port 3000)
+  backend-stop           Stop Apsara Node backend
+  backend-status         Print backend JSON health
+  backend-logs           Stream backend logs
+  web                    Launch backend + React web widget (run-all.sh)
+  electron               Launch desktop Electron floating widget (Wayland Ozone)
+EOF
+    ;;
+
+  *)
+    echo "Unknown command: $cmd (try 'apsara-widget help')" >&2
+    exit 1
+    ;;
+esac

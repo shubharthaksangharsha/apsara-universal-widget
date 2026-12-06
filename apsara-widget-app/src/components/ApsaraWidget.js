@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import ReactDOM from 'react-dom';
 import './ApsaraWidget.css';
 import './themes.css';
-import GeneratedImageViewer from './GeneratedImageViewer'; // Import theme system
+import GeneratedImageViewer from './GeneratedImageViewer';
+import SiriRobotCore from './SiriRobotCore';
 
 // Debug logging toggle
 const DEBUG_LOG = true; // Set to false to disable debug logging
@@ -16,6 +17,7 @@ const debugLog = (...args) => {
 const BACKEND_WS_URL = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
     ? 'ws://localhost:3000'  // Local backend for testing
     : 'wss://apsara-devshubh.devshubh.me';  // Production backend
+const BACKEND_HTTP_URL = BACKEND_WS_URL.replace(/^ws/i, 'http');
 
 const ApsaraWidget = () => {
   const [isConnected, setIsConnected] = useState(false);
@@ -23,6 +25,7 @@ const ApsaraWidget = () => {
   const [isMicMuted, setIsMicMuted] = useState(false);
   const [statusText, setStatusText] = useState('Talk to Apsara');
   const [isPlaying, setIsPlaying] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [isCameraActive, setIsCameraActive] = useState(false);
   const [selectedResolution, setSelectedResolution] = useState(() => {
@@ -36,21 +39,45 @@ const ApsaraWidget = () => {
   const [currentTheme, setCurrentTheme] = useState(() => {
     try {
       const saved = localStorage.getItem('apsara-theme');
-      console.log('🔍 React initialization - localStorage available:', typeof localStorage !== 'undefined');
-      console.log('🔍 React initialization - Theme from localStorage:', saved);
-      console.log('🔍 React initialization - All localStorage keys:', Object.keys(localStorage));
-      const theme = saved || 'light';
-      console.log('🎨 React - Initializing theme state:', theme);
+      const theme = saved || 'omarchy';
       return theme;
     } catch (e) {
       console.error('❌ React - Failed to read theme from localStorage:', e);
-      return 'light';
+      return 'dark';
     }
   }); // Theme state
+  const [omarchyTheme, setOmarchyTheme] = useState(null);
   const [showThemeSelector, setShowThemeSelector] = useState(false); // Theme selector visibility
   const [availableTools, setAvailableTools] = useState([]); // Available tools from backend
   const [showToolsSelector, setShowToolsSelector] = useState(false); // Tools selector visibility
   const [generatedImage, setGeneratedImage] = useState(null); // Generated image data for viewer
+
+  // Gemini Live & Gemini 4 Background Agents state
+  const [liveConfig, setLiveConfig] = useState({
+    model: 'gemini-4-live',
+    activeModel: null,
+    voice: 'Aoede',
+    thinkingLevel: 'medium',
+    includeThoughts: true,
+    vadMode: 'auto',
+    startSensitivity: 'HIGH',
+    endSensitivity: 'LOW',
+    silenceDurationMs: 450,
+    contextCompression: true,
+  });
+  const [liveModels, setLiveModels] = useState([]);
+  const [availableVoices, setAvailableVoices] = useState(['Aoede', 'Kore', 'Puck', 'Charon', 'Fenrir', 'Leda', 'Orus', 'Zephyr']);
+  const [gemini4Models, setGemini4Models] = useState([]);
+  const [agentsList, setAgentsList] = useState([]);
+  const [showLiveAgentsPanel, setShowLiveAgentsPanel] = useState(false);
+  const [livePanelTab, setLivePanelTab] = useState('live'); // 'live' | 'agents'
+  const [agentPrompt, setAgentPrompt] = useState('');
+  const [selectedAgentModel, setSelectedAgentModel] = useState('gemini-4-hydrogen');
+  const [interactionStatus, setInteractionStatus] = useState(null);
+  const [liveActivity, setLiveActivity] = useState(null); // { role, text, badge }
+  const [showTextBar, setShowTextBar] = useState(false);
+  const [textMessage, setTextMessage] = useState('');
+  const [isPttActive, setIsPttActive] = useState(false);
 
   // Refs
   const wsRef = useRef(null);
@@ -69,12 +96,15 @@ const ApsaraWidget = () => {
   const isMutedRef = useRef(false); // Track mute state in ref for callback
   const isListeningRef = useRef(false); // Track listening state in ref for animation
   const isPlayingRef = useRef(false); // Track playing state in ref for visualization
+  const lastLevelEmitRef = useRef(0);
+  const activityHideTimerRef = useRef(null);
   const screenStreamRef = useRef(null); // Screen capture stream
   const screenCaptureIntervalRef = useRef(null); // Interval for capturing frames
   const cameraStreamRef = useRef(null); // Camera stream
   const cameraCaptureIntervalRef = useRef(null); // Interval for camera frames
   const resolutionSelectorRef = useRef(null); // Ref for screen resolution selector button
   const cameraResolutionSelectorRef = useRef(null); // Ref for camera resolution selector button
+  const liveAgentsBtnRef = useRef(null);
   
   // Available screen resolutions
   const availableResolutions = [
@@ -99,6 +129,7 @@ const ApsaraWidget = () => {
 
   // Theme definitions
   const themes = [
+    { name: 'Omarchy OS', class: 'omarchy' },
     { name: 'light', class: 'light' },
     { name: 'dark', class: 'dark' },
     { name: 'nightly', class: 'nightly' },
@@ -116,32 +147,44 @@ const ApsaraWidget = () => {
     debugLog(`🎨 Theme changed to: ${themeName}`);
   };
 
-  // Initialize visualizer (extra small for minimal look)
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (canvas) {
-      canvas.width = 42;
-      canvas.height = 42;
+  // Helper to show transient status/transcript pill above widget
+  const showActivityPill = (role, text, badge = null, autoHideMs = 12000) => {
+    if (!text) return;
+    setLiveActivity({ role, text, badge, ts: Date.now() });
+    if (activityHideTimerRef.current) clearTimeout(activityHideTimerRef.current);
+    if (autoHideMs > 0) {
+      activityHideTimerRef.current = setTimeout(() => {
+        setLiveActivity(null);
+      }, autoHideMs);
     }
-  }, []);
+  };
 
   // Remove preload theme class from body on mount (added in index.html to prevent white flash)
   useEffect(() => {
     document.body.className = '';
     debugLog('🎨 Theme state initialized:', currentTheme);
-    debugLog('📺 Screen resolution initialized:', selectedResolution);
-    debugLog('📹 Camera resolution initialized:', selectedCameraResolution);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []); // Only run once on mount to log initial values
+  }, []);
+
+  // Keyboard Escape handler closes open floating drawers cleanly
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setShowResolutionMenu(false);
+        setShowCameraResolutionMenu(false);
+        setShowThemeSelector(false);
+        setShowToolsSelector(false);
+        setShowLiveAgentsPanel(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Save theme to localStorage when changed
   useEffect(() => {
     try {
       localStorage.setItem('apsara-theme', currentTheme);
-      const verification = localStorage.getItem('apsara-theme');
-      console.log('💾 Saved theme:', currentTheme);
-      console.log('✅ Verified saved theme:', verification);
-      console.log('🔍 All localStorage after save:', Object.keys(localStorage));
     } catch (e) {
       console.error('❌ Failed to save theme:', e);
     }
@@ -150,57 +193,76 @@ const ApsaraWidget = () => {
   // Save screen resolution to localStorage when changed
   useEffect(() => {
     localStorage.setItem('apsara-screen-resolution', selectedResolution);
-    debugLog('💾 Saved screen resolution:', selectedResolution);
   }, [selectedResolution]);
 
   // Save camera resolution to localStorage when changed
   useEffect(() => {
     localStorage.setItem('apsara-camera-resolution', selectedCameraResolution);
-    debugLog('💾 Saved camera resolution:', selectedCameraResolution);
   }, [selectedCameraResolution]);
 
-  // Fetch available tools from backend on mount
+  // Fetch tools, Gemini Live config, Background Agents & Omarchy live theme on mount
   useEffect(() => {
-    const fetchTools = async () => {
+    const bootstrapBackendState = async () => {
       try {
-        // Load saved tools state from localStorage
         const savedToolsState = localStorage.getItem('apsara-enabled-tools');
-        
-        // If we have saved state, apply it to backend first
         if (savedToolsState) {
           try {
             const toolsState = JSON.parse(savedToolsState);
-            debugLog('📦 Restoring saved tools state:', toolsState);
-            
-            await fetch(`${BACKEND_WS_URL.replace('ws://', 'http://').replace('wss://', 'https://')}/api/tools/update`, {
+            await fetch(`${BACKEND_HTTP_URL}/api/tools/update`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ enabled: toolsState })
+              body: JSON.stringify({ tools: toolsState }),
             });
           } catch (e) {
             console.error('❌ Error restoring tools state:', e);
           }
         }
-        
-        // Fetch current tools from backend
-        const response = await fetch(`${BACKEND_WS_URL.replace('ws://', 'http://').replace('wss://', 'https://')}/api/tools`);
-        const data = await response.json();
-        if (data.success) {
-          setAvailableTools(data.tools);
-          debugLog('🔧 Loaded available tools:', data.tools);
-        } else {
-          // Backend responded but with error
-          setAvailableTools([]);
-          console.error('❌ Backend returned error:', data.error);
+
+        const [toolsRes, liveRes, agentsRes, omarchyRes] = await Promise.allSettled([
+          fetch(`${BACKEND_HTTP_URL}/api/tools`),
+          fetch(`${BACKEND_HTTP_URL}/api/live/config`),
+          fetch(`${BACKEND_HTTP_URL}/api/agents`),
+          fetch(`${BACKEND_HTTP_URL}/api/omarchy/theme`),
+        ]);
+
+        if (toolsRes.status === 'fulfilled' && toolsRes.value.ok) {
+          const data = await toolsRes.value.json();
+          if (data.success) setAvailableTools(data.tools);
+        }
+
+        if (liveRes.status === 'fulfilled' && liveRes.value.ok) {
+          const data = await liveRes.value.json();
+          if (data.success) {
+            if (data.config) setLiveConfig((prev) => ({ ...prev, ...data.config }));
+            if (Array.isArray(data.models)) setLiveModels(data.models);
+            if (Array.isArray(data.voices)) setAvailableVoices(data.voices);
+            if (Array.isArray(data.gemini4Models)) setGemini4Models(data.gemini4Models);
+          }
+        }
+
+        if (agentsRes.status === 'fulfilled' && agentsRes.value.ok) {
+          const data = await agentsRes.value.json();
+          if (data.success && Array.isArray(data.agents)) {
+            setAgentsList(data.agents);
+          }
+        }
+
+        if (omarchyRes.status === 'fulfilled' && omarchyRes.value.ok) {
+          const data = await omarchyRes.value.json();
+          if (data.success && data.theme) {
+            setOmarchyTheme(data.theme);
+            if (!localStorage.getItem('apsara-theme') && !data.theme.available) {
+              setCurrentTheme('dark');
+            }
+          }
         }
       } catch (error) {
-        // Backend is not running or not reachable
-        console.error('❌ Error fetching tools:', error);
-        setAvailableTools([]); // Set empty array to show error message in UI
+        console.error('❌ Error bootstrapping backend state:', error);
+        setAvailableTools([]);
       }
     };
-    
-    fetchTools();
+
+    bootstrapBackendState();
   }, []);
 
   // Close resolution menu when clicking outside
@@ -283,33 +345,59 @@ const ApsaraWidget = () => {
     }
   }, [showToolsSelector]);
 
-  // Resize Electron window when dropdown opens/closes
+  // Close Live/Agents panel when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (showLiveAgentsPanel) {
+        const panel = document.querySelector('.live-agents-panel');
+        const button = liveAgentsBtnRef.current;
+        if ((!panel || !panel.contains(e.target)) && (!button || !button.contains(e.target))) {
+          setShowLiveAgentsPanel(false);
+        }
+      }
+    };
+    if (showLiveAgentsPanel) {
+      document.addEventListener('mousedown', handleClickOutside);
+      return () => document.removeEventListener('mousedown', handleClickOutside);
+    }
+  }, [showLiveAgentsPanel]);
+
+  // Resize Electron window when any floating drawer, text bar, or transcript pill opens/closes
   useEffect(() => {
     const isElectron = typeof window !== 'undefined' && window.process && window.process.type === 'renderer';
-    
+
     if (isElectron && typeof window !== 'undefined' && window.require) {
       try {
         const { ipcRenderer } = window.require('electron');
-        
-        // Check if ANY dropdown is open
-        const anyDropdownOpen = showResolutionMenu || showCameraResolutionMenu || showThemeSelector || showToolsSelector;
-        
+        const anyDropdownOpen =
+          showResolutionMenu ||
+          showCameraResolutionMenu ||
+          showThemeSelector ||
+          showToolsSelector ||
+          showLiveAgentsPanel ||
+          showTextBar ||
+          Boolean(liveActivity);
+
         if (anyDropdownOpen) {
-          // Opening: resize immediately, but keep window at bottom
           ipcRenderer.send('resize-for-dropdown', { show: true });
-          debugLog('📐 Window expanded for dropdown');
         } else {
-          // Closing: delay resize to allow animation to complete
           setTimeout(() => {
             ipcRenderer.send('resize-for-dropdown', { show: false });
-            debugLog('📐 Window collapsed after dropdown closed');
-          }, 250); // Wait for animation (200ms) + small buffer
+          }, 250);
         }
       } catch (err) {
         debugLog('Error resizing window:', err);
       }
     }
-  }, [showResolutionMenu, showCameraResolutionMenu, showThemeSelector, showToolsSelector]);
+  }, [
+    showResolutionMenu,
+    showCameraResolutionMenu,
+    showThemeSelector,
+    showToolsSelector,
+    showLiveAgentsPanel,
+    showTextBar,
+    liveActivity,
+  ]);
 
   // Connect to backend
   const connectToBackend = async () => {
@@ -342,6 +430,8 @@ const ApsaraWidget = () => {
           setIsConnected(false);
           setIsListening(false);
           setIsPlaying(false); // Reset playing state
+          setAudioLevel(0);
+          setInteractionStatus(null);
           isPlayingRef.current = false; // Reset playing ref
           isListeningRef.current = false; // Reset listening ref
           setIsMicMuted(false); // Reset mute state
@@ -349,15 +439,6 @@ const ApsaraWidget = () => {
           setStatusText('Talk to Apsara'); // Reset status immediately
           stopMicrophone();
           stopAudioPlayback(); // Stop any audio playback
-          
-          // Clear the visualizer canvas
-          const canvas = canvasRef.current;
-          if (canvas) {
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.clearRect(0, 0, canvas.width, canvas.height);
-            }
-          }
         };
       } catch (error) {
         reject(error);
@@ -371,11 +452,114 @@ const ApsaraWidget = () => {
       case 'status':
         if (message.status === 'connected') {
           setStatusText('Ready');
+        } else if (message.status === 'failover' || message.status === 'reconnecting') {
+          setStatusText(message.message || 'Switching Live model...');
+          showActivityPill('system', message.message || 'Switching Live model...', 'LIVE');
+        } else if (message.status === 'disconnected') {
+          setInteractionStatus(null);
+          setIsPlaying(false);
         }
+        break;
+
+      case 'live_ready':
+        if (message.config) setLiveConfig((prev) => ({ ...prev, ...message.config }));
+        setStatusText(
+          message.usedFallback ? `Live (${message.model})` : 'Ready'
+        );
+        break;
+
+      case 'live_config':
+        if (message.config) setLiveConfig((prev) => ({ ...prev, ...message.config }));
+        if (Array.isArray(message.models)) setLiveModels(message.models);
+        if (Array.isArray(message.voices)) setAvailableVoices(message.voices);
+        if (Array.isArray(message.gemini4Models)) setGemini4Models(message.gemini4Models);
+        break;
+
+      case 'omarchy_theme':
+        if (message.theme) setOmarchyTheme(message.theme);
+        break;
+
+      case 'agents_list':
+        if (Array.isArray(message.agents)) setAgentsList(message.agents);
+        break;
+
+      case 'agent_started':
+      case 'agent_update':
+        if (message.agent) {
+          const updated = message.agent;
+          setAgentsList((prev) => {
+            const idx = prev.findIndex((a) => a.id === updated.id);
+            if (idx === -1) return [updated, ...prev].slice(0, 40);
+            const copy = [...prev];
+            copy[idx] = updated;
+            return copy;
+          });
+          if (updated.status === 'completed' || updated.status === 'failed') {
+            showActivityPill(
+              'agent',
+              `${updated.modelLabel} ${updated.status}: ${String(updated.prompt || '').slice(0, 80)}`,
+              updated.status.toUpperCase(),
+              10000
+            );
+          }
+        }
+        break;
+
+      case 'transcript':
+        if (message.text) {
+          showActivityPill(
+            message.role || 'assistant',
+            message.text,
+            message.role === 'user' ? 'YOU' : 'APSARA',
+            12000
+          );
+        }
+        break;
+
+      case 'thought':
+        if (message.text) {
+          showActivityPill('thought', message.text, 'THINKING', 7000);
+        }
+        break;
+
+      case 'interaction_status':
+        setInteractionStatus(message.status || null);
+        if (message.status === 'THINKING' || message.status === 'PROCESSING') {
+          setStatusText('Thinking...');
+        } else if (message.status === 'IDLE' && isListeningRef.current) {
+          setStatusText('Listening...');
+        }
+        break;
+
+      case 'tool_call':
+        setStatusText(`Running ${message.name}...`);
+        showActivityPill('tool', `Running ${message.name}`, 'TOOL', 6000);
+        break;
+
+      case 'tool_result':
+        if (isListeningRef.current && !isPlayingRef.current) {
+          setStatusText('Listening...');
+        }
+        break;
+
+      case 'go_away':
+        showActivityPill('system', 'Refreshing 2hr session cleanly...', 'SESSION', 5000);
         break;
 
       case 'gemini_message':
         handleGeminiMessage(message.data);
+        break;
+
+      case 'turn_complete':
+        setIsPlaying(false);
+        isPlayingRef.current = false;
+        setInteractionStatus(null);
+        break;
+
+      case 'interrupted':
+        stopAudioPlayback();
+        setInteractionStatus(null);
+        setStatusText('Listening...');
         break;
 
       case 'generated_image':
@@ -727,107 +911,44 @@ const ApsaraWidget = () => {
     }
   };
 
-  // Visualization - Dynamic colors based on who's speaking with smooth animation
+  // Audio level tracker feeding SiriRobotCore's layered Siri plasma wave visualizer
   const startVisualization = () => {
     const draw = () => {
-      // Check ref instead of state to avoid closure issues
       if (!isListeningRef.current) {
-        const ctx = canvasRef.current?.getContext('2d');
-        if (ctx) {
-          ctx.clearRect(0, 0, 42, 42);
-        }
+        setAudioLevel(0);
         return;
       }
 
-      // IMPORTANT: Request next frame FIRST to ensure continuous loop
       animationFrameRef.current = requestAnimationFrame(draw);
 
-      const ctx = canvasRef.current?.getContext('2d');
-      if (!ctx) return;
-
-      // Clear canvas
-      ctx.clearRect(0, 0, 42, 42);
-
-      // Choose which analyser to use based on who's speaking
-      const isSpeaking = isPlayingRef.current; // Use ref to get real-time value
-      
-      // Don't visualize USER microphone when muted - but still show Apsara's visualizer
+      const isSpeaking = isPlayingRef.current;
       if (isMutedRef.current && !isSpeaking) {
-        return; // Skip visualization only for user when muted
+        if (audioLevel !== 0) setAudioLevel(0);
+        return;
       }
-      
+
       const activeAnalyser = isSpeaking ? playbackAnalyserRef.current : analyserRef.current;
-      
       if (!activeAnalyser) return;
 
       const bufferLength = activeAnalyser.frequencyBinCount;
       const dataArray = new Uint8Array(bufferLength);
       activeAnalyser.getByteFrequencyData(dataArray);
 
-      // Debug: Log max amplitude occasionally to verify data is flowing
-      if (Math.random() < 0.05) { // Log ~5% of frames
-        const maxVal = Math.max(...dataArray);
-        debugLog(`🎵 Visualizer: ${isSpeaking ? 'Apsara' : 'User'} - Max amplitude: ${maxVal}, BufferLength: ${bufferLength}`);
+      const sliceEnd = isSpeaking ? Math.max(8, Math.floor(bufferLength * 0.55)) : bufferLength;
+      let sum = 0;
+      for (let i = 0; i < sliceEnd; i++) {
+        sum += dataArray[i];
       }
+      const avg = sum / (sliceEnd * 255);
+      const boosted = Math.min(1, avg * (isSpeaking ? 2.4 : 3.0));
 
-      const centerX = 42 / 2;
-      const centerY = 42 / 2;
-      const radius = 15;
-      const bars = 20;
-
-      // Different colors and height multiplier based on who's speaking
-      // Make Apsara's spikes MUCH bigger and more dramatic
-      const heightMultiplier = isSpeaking ? 20 : 8; // 2.5x bigger when Apsara speaks!
-
-      for (let i = 0; i < bars; i++) {
-        const angle = (i / bars) * Math.PI * 2;
-        
-        // For playback (Apsara), sample from lower frequencies where speech has more energy
-        // This makes the bars more reactive and dramatic
-        let dataIndex;
-        if (isSpeaking) {
-          // Map to lower 50% of frequency bins for speech frequencies
-          dataIndex = Math.floor((i / bars) * (bufferLength * 0.5));
-        } else {
-          // User mic - use full spectrum
-          dataIndex = Math.floor((i / bars) * bufferLength);
-        }
-        
-        // Get the frequency value and apply multiplier
-        const value = dataArray[dataIndex];
-        const height = (value / 255) * heightMultiplier;
-
-        const x1 = centerX + Math.cos(angle) * radius;
-        const y1 = centerY + Math.sin(angle) * radius;
-        const x2 = centerX + Math.cos(angle) * (radius + height);
-        const y2 = centerY + Math.sin(angle) * (radius + height);
-
-        const gradient = ctx.createLinearGradient(x1, y1, x2, y2);
-        
-        if (isSpeaking) {
-          // Apsara speaking - Orange gradient (spreads more)
-          gradient.addColorStop(0, '#e8832a');   // Wyndham Orange
-          gradient.addColorStop(0.5, '#f5a54a'); // Light Orange
-          gradient.addColorStop(1, '#d46e1a');   // Dark Orange
-        } else {
-          // You speaking - Original gold/orange/green gradient
-          gradient.addColorStop(0, '#FFD700');   // Gold
-          gradient.addColorStop(0.5, '#FFA500'); // Orange
-          gradient.addColorStop(1, '#32CD32');   // Green
-        }
-
-        ctx.strokeStyle = gradient;
-        ctx.lineWidth = 2;
-        ctx.lineCap = 'round';
-
-        ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-        ctx.stroke();
+      const now = performance.now();
+      if (now - lastLevelEmitRef.current > 45) {
+        lastLevelEmitRef.current = now;
+        setAudioLevel(Number(boosted.toFixed(2)));
       }
     };
 
-    // Start the animation loop
     draw();
   };
 
@@ -1681,9 +1802,123 @@ const ApsaraWidget = () => {
     setGeneratedImage(null);
   };
 
+  // Update Gemini Live configuration (model, voice, thinkingLevel, VAD)
+  const handleUpdateLiveConfig = async (patch, reconnect = true) => {
+    const nextConfig = { ...liveConfig, ...patch };
+    setLiveConfig(nextConfig);
+
+    try {
+      await fetch(`${BACKEND_HTTP_URL}/api/live/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+    } catch (err) {
+      debugLog('Live config HTTP save skipped:', err);
+    }
+
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'set_live_config', config: patch, reconnect }));
+    }
+  };
+
+  const handleLaunchAgent = async (e) => {
+    e?.preventDefault();
+    const prompt = agentPrompt.trim();
+    if (!prompt) return;
+
+    setAgentPrompt('');
+    try {
+      const res = await fetch(`${BACKEND_HTTP_URL}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: selectedAgentModel, prompt, source: 'ui' }),
+      });
+      const data = await res.json();
+      if (data.success && data.agent) {
+        setAgentsList((prev) => [data.agent, ...prev.filter((a) => a.id !== data.agent.id)]);
+        showActivityPill('agent', `Started ${data.agent.modelLabel}`, 'QUEUED', 6000);
+      }
+    } catch (err) {
+      showActivityPill('error', `Failed to start agent: ${err.message}`, 'ERR', 7000);
+    }
+  };
+
+  const handleCancelAgent = async (taskId, e) => {
+    e?.stopPropagation();
+    try {
+      await fetch(`${BACKEND_HTTP_URL}/api/agents/${encodeURIComponent(taskId)}/cancel`, {
+        method: 'POST',
+      });
+    } catch (err) {
+      debugLog('Cancel agent error:', err);
+    }
+  };
+
+  const handleSendText = async (e) => {
+    e?.preventDefault();
+    const text = textMessage.trim();
+    if (!text) return;
+
+    setTextMessage('');
+    showActivityPill('user', text, 'YOU', 9000);
+
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'text', text }));
+      return;
+    }
+
+    // Fallback when Live voice isn't started: answer directly via Gemini 4 API
+    try {
+      setInteractionStatus('THINKING');
+      const res = await fetch(`${BACKEND_HTTP_URL}/api/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: selectedAgentModel, prompt: text }),
+      });
+      const data = await res.json();
+      setInteractionStatus(null);
+      if (data.success && data.outputText) {
+        showActivityPill('assistant', data.outputText, data.model || 'Gemini 4', 18000);
+      }
+    } catch (err) {
+      setInteractionStatus(null);
+      showActivityPill('error', err.message, 'ERR', 7000);
+    }
+  };
+
+  const handlePttStart = (e) => {
+    e.stopPropagation();
+    if (isPttActive) return;
+    setIsPttActive(true);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'activity_start' }));
+    }
+  };
+
+  const handlePttEnd = (e) => {
+    e.stopPropagation();
+    if (!isPttActive) return;
+    setIsPttActive(false);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'activity_end' }));
+    }
+  };
+
+  const runningAgentCount = agentsList.filter((a) => a.status === 'in_progress' || a.status === 'queued').length;
+  const activeModelShort = (liveConfig.activeModel || liveConfig.model || 'gemini-4-live')
+    .replace('gemini-', '')
+    .replace('-flash-live-preview', '')
+    .replace('-extended-thinking', '+T');
+
+  const omarchyStyleVars = currentTheme === 'omarchy' && omarchyTheme?.cssVars ? omarchyTheme.cssVars : undefined;
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      if (activityHideTimerRef.current) clearTimeout(activityHideTimerRef.current);
       stopMicrophone();
       stopAudioPlayback();
       stopScreenShare();
@@ -1699,7 +1934,7 @@ const ApsaraWidget = () => {
   }, []); // Empty deps intentional - cleanup only on unmount
 
   return (
-    <div className={`apsara-widget theme-${currentTheme}`}>
+    <div className={`apsara-widget theme-${currentTheme}`} style={omarchyStyleVars}>
       {/* Close button for Electron */}
       <button className="close-button" onClick={handleCloseClick} title="Close">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1708,16 +1943,69 @@ const ApsaraWidget = () => {
         </svg>
       </button>
 
+      {/* Live transcript / thinking / agent activity floating pill above the widget */}
+      {liveActivity && (
+        <div
+          className={`activity-pill role-${liveActivity.role}`}
+          role="status"
+          aria-live="polite"
+          onClick={() => setLiveActivity(null)}
+          title="Click to dismiss"
+        >
+          {liveActivity.badge && <span className="activity-badge">{liveActivity.badge}</span>}
+          <span className="activity-text">{liveActivity.text}</span>
+        </div>
+      )}
+
+      {/* Optional inline text / Push-to-Talk bar */}
+      {(showTextBar || liveConfig.vadMode === 'manual') && (
+        <form className="quick-text-bar" onSubmit={handleSendText} onClick={(e) => e.stopPropagation()}>
+          {liveConfig.vadMode === 'manual' && isConnected && (
+            <button
+              type="button"
+              className={`ptt-hold-button ${isPttActive ? 'active' : ''}`}
+              onPointerDown={handlePttStart}
+              onPointerUp={handlePttEnd}
+              onPointerLeave={handlePttEnd}
+              title="Hold to speak (Manual PTT)"
+            >
+              {isPttActive ? 'Speaking...' : 'Hold PTT'}
+            </button>
+          )}
+          <input
+            type="text"
+            className="quick-text-input"
+            value={textMessage}
+            onChange={(e) => setTextMessage(e.target.value)}
+            placeholder={isConnected ? 'Send message to Live session...' : 'Ask Gemini 4 directly...'}
+            aria-label="Send message to Apsara"
+          />
+          <button type="submit" className="quick-text-send" disabled={!textMessage.trim()}>
+            Send
+          </button>
+        </form>
+      )}
+
       <div className="widget-panel" onClick={handleWidgetClick}>
         <div className="visualizer-container">
-          <canvas ref={canvasRef} id="miniVisualizer"></canvas>
-          <div className={`visualizer-orb ${isListening ? 'listening' : ''} ${isPlaying ? 'speaking' : ''}`}>
-            <div className="orb-inner"></div>
-          </div>
+          <SiriRobotCore
+            isConnected={isConnected}
+            isListening={isListening}
+            isSpeaking={isPlaying}
+            isThinking={Boolean(interactionStatus === 'THINKING' || interactionStatus === 'PROCESSING' || runningAgentCount > 0)}
+            isMuted={isMicMuted}
+            audioLevel={audioLevel}
+            size={54}
+            title={isConnected ? 'Apsara Live active' : 'Click to talk with Apsara'}
+          />
         </div>
 
         <div className="widget-content">
           <span className="widget-text">{statusText}</span>
+          <span className="widget-model-chip" title={`Requested: ${liveConfig.model}`}>
+            {activeModelShort}
+            {runningAgentCount > 0 ? ` · ${runningAgentCount} agent` : ''}
+          </span>
         </div>
 
         {/* Control buttons */}
@@ -1883,10 +2171,47 @@ const ApsaraWidget = () => {
           )}
         </div>
 
+        {/* Quick Text / PTT toggle button */}
+        <button
+          className={`text-toggle-button ${showTextBar ? 'active' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowTextBar(!showTextBar);
+          }}
+          title="Toggle text prompt / PTT bar"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+          </svg>
+        </button>
+
+        {/* Gemini Live + Background Agents panel button */}
+        <button
+          ref={liveAgentsBtnRef}
+          className={`live-agents-button ${showLiveAgentsPanel ? 'active' : ''} ${runningAgentCount > 0 ? 'has-running' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowToolsSelector(false);
+            setShowThemeSelector(false);
+            setShowLiveAgentsPanel(!showLiveAgentsPanel);
+          }}
+          title="Gemini Live settings & Gemini 4 Background Agents"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+          </svg>
+          {runningAgentCount > 0 && <span className="agent-count-dot">{runningAgentCount}</span>}
+        </button>
+
         {/* Tools selector button */}
         <button
           className="tools-button"
-          onClick={(e) => { e.stopPropagation(); setShowToolsSelector(!showToolsSelector); }}
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowLiveAgentsPanel(false);
+            setShowThemeSelector(false);
+            setShowToolsSelector(!showToolsSelector);
+          }}
           title="Configure tools"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1897,7 +2222,12 @@ const ApsaraWidget = () => {
         {/* Settings/Theme button */}
         <button
           className="settings-button"
-          onClick={(e) => { e.stopPropagation(); setShowThemeSelector(!showThemeSelector); }}
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowLiveAgentsPanel(false);
+            setShowToolsSelector(false);
+            setShowThemeSelector(!showThemeSelector);
+          }}
           title="Change theme"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -1906,9 +2236,177 @@ const ApsaraWidget = () => {
           </svg>
         </button>
 
+        {/* Gemini Live + Background Agents panel - Opens upward */}
+        {showLiveAgentsPanel && ReactDOM.createPortal(
+          <div className={`apsara-widget theme-${currentTheme}`} style={omarchyStyleVars}>
+            <div className="live-agents-panel" onClick={(e) => e.stopPropagation()}>
+              <div className="panel-tabs">
+                <button
+                  type="button"
+                  className={`panel-tab ${livePanelTab === 'live' ? 'active' : ''}`}
+                  onClick={() => setLivePanelTab('live')}
+                >
+                  Gemini Live
+                </button>
+                <button
+                  type="button"
+                  className={`panel-tab ${livePanelTab === 'agents' ? 'active' : ''}`}
+                  onClick={() => setLivePanelTab('agents')}
+                >
+                  Gemini 4 Agents {agentsList.length > 0 ? `(${agentsList.length})` : ''}
+                </button>
+              </div>
+
+              {livePanelTab === 'live' ? (
+                <div className="live-settings-body">
+                  <div className="setting-group">
+                    <label className="setting-label">Live Model</label>
+                    <div className="chip-grid">
+                      {(liveModels.length > 0
+                        ? liveModels
+                        : [
+                            { id: 'gemini-4-live', label: '4 Live (Auto)' },
+                            { id: 'gemini-3.8-live', label: '3.8 Live' },
+                            { id: 'gemini-3.8-live-extended-thinking', label: '3.8 Thinking' },
+                            { id: 'gemini-3.1-flash-live-preview', label: '3.1 Backup' },
+                          ]
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={`choice-chip ${liveConfig.model === m.id ? 'active' : ''}`}
+                          onClick={() => handleUpdateLiveConfig({ model: m.id }, true)}
+                          title={m.description || m.id}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="setting-group">
+                    <label className="setting-label">Voice</label>
+                    <div className="chip-row-scroll">
+                      {availableVoices.map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          className={`choice-chip ${liveConfig.voice === v ? 'active' : ''}`}
+                          onClick={() => handleUpdateLiveConfig({ voice: v }, true)}
+                        >
+                          {v}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="setting-row-2col">
+                    <div className="setting-group">
+                      <label className="setting-label">Thinking</label>
+                      <select
+                        className="setting-select"
+                        value={liveConfig.thinkingLevel || 'medium'}
+                        onChange={(e) => handleUpdateLiveConfig({ thinkingLevel: e.target.value }, true)}
+                      >
+                        <option value="minimal">Minimal</option>
+                        <option value="low">Low</option>
+                        <option value="medium">Medium</option>
+                        <option value="high">High</option>
+                      </select>
+                    </div>
+
+                    <div className="setting-group">
+                      <label className="setting-label">Turn Detection (VAD)</label>
+                      <select
+                        className="setting-select"
+                        value={liveConfig.vadMode || 'auto'}
+                        onChange={(e) => handleUpdateLiveConfig({ vadMode: e.target.value }, true)}
+                      >
+                        <option value="auto">Automatic VAD</option>
+                        <option value="manual">Manual PTT</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="agents-panel-body">
+                  <form className="agent-launch-form" onSubmit={handleLaunchAgent}>
+                    <select
+                      className="setting-select"
+                      value={selectedAgentModel}
+                      onChange={(e) => setSelectedAgentModel(e.target.value)}
+                    >
+                      {(gemini4Models.length > 0
+                        ? gemini4Models
+                        : [
+                            { id: 'gemini-4-hydrogen', label: '4 Hydrogen' },
+                            { id: 'gemini-4-neon', label: '4 Neon' },
+                            { id: 'gemini-4-carbon', label: '4 Carbon' },
+                            { id: 'gemini-4-argon', label: '4 Argon' },
+                            { id: 'deep-research-preview-04-2026', label: 'Deep Research' },
+                            { id: 'antigravity-preview-09-2026', label: 'Antigravity Agent' },
+                          ]
+                      ).map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      className="agent-prompt-input"
+                      value={agentPrompt}
+                      onChange={(e) => setAgentPrompt(e.target.value)}
+                      placeholder="Background task for Gemini 4..."
+                    />
+                    <button type="submit" className="agent-run-btn" disabled={!agentPrompt.trim()}>
+                      Run
+                    </button>
+                  </form>
+
+                  <div className="agents-list">
+                    {agentsList.length === 0 ? (
+                      <div className="agents-empty">
+                        No background tasks yet. Run a Gemini 4 model or Deep Research task above.
+                      </div>
+                    ) : (
+                      agentsList.slice(0, 12).map((a) => (
+                        <div key={a.id} className={`agent-card status-${a.status}`}>
+                          <div className="agent-card-top">
+                            <span className="agent-model-tag">{a.modelLabel || a.model}</span>
+                            <span className={`agent-status-badge ${a.status}`}>{a.status}</span>
+                            {(a.status === 'in_progress' || a.status === 'queued') && (
+                              <button
+                                type="button"
+                                className="agent-cancel-btn"
+                                onClick={(e) => handleCancelAgent(a.id, e)}
+                              >
+                                Stop
+                              </button>
+                            )}
+                          </div>
+                          <div className="agent-prompt-preview">{a.prompt}</div>
+                          {a.outputText && (
+                            <div className="agent-output-preview">
+                              {a.outputText.slice(0, 220)}
+                              {a.outputText.length > 220 ? '...' : ''}
+                            </div>
+                          )}
+                          {a.error && <div className="agent-error-preview">{a.error}</div>}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
+
         {/* Theme selector panel - Opens upward */}
         {showThemeSelector && ReactDOM.createPortal(
-          <div className={`apsara-widget theme-${currentTheme}`}>
+          <div className={`apsara-widget theme-${currentTheme}`} style={omarchyStyleVars}>
             <div 
               className="theme-selector-panel"
               onClick={(e) => e.stopPropagation()}
@@ -1934,7 +2432,7 @@ const ApsaraWidget = () => {
 
         {/* Tools selector panel - Opens upward */}
         {showToolsSelector && ReactDOM.createPortal(
-          <div className={`apsara-widget theme-${currentTheme}`}>
+          <div className={`apsara-widget theme-${currentTheme}`} style={omarchyStyleVars}>
             <div 
               className="tools-selector-panel"
               onClick={(e) => e.stopPropagation()}

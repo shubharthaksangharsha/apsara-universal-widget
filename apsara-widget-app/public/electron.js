@@ -5,6 +5,12 @@ const isDev = require('electron-is-dev');
 const isWindows = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
 
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer,WaylandWindowDecorations');
+  app.commandLine.appendSwitch('class', 'apsara-widget');
+}
+
 
 let mainWindow;
 let borderWindow = null; // Fullscreen red border overlay
@@ -20,8 +26,8 @@ function createWindow() {
   const primaryDisplay = screen.getPrimaryDisplay();
   const { width: screenWidth, height: screenHeight } = primaryDisplay.workAreaSize;
 
-  const windowWidth = 580;
-  const windowHeight = 120;
+  const windowWidth = 640;
+  const windowHeight = 128;
 
   let x, y;
 
@@ -294,21 +300,18 @@ ipcMain.on('dropdown-selection', (event, selection) => {
 ipcMain.on('resize-for-dropdown', (event, { show }) => {
   if (!mainWindow) return;
 
-  const windowWidth = 580;
-  const normalHeight = 120;
-  const expandedHeight = 600; // Increased for tools panel (was 450, then 550)
+  const windowWidth = 640;
+  const normalHeight = 128;
+  const expandedHeight = 620;
 
   const display = screen.getPrimaryDisplay().workAreaSize;
-  const maxY = display.height - normalHeight - 20;
+  const maxY = Math.max(0, display.height - normalHeight - 20);
 
   const currentBounds = mainWindow.getBounds();
   const heightDiff = expandedHeight - normalHeight;
 
   if (show) {
-    // Expand UPWARD
-    const newY = isWindows
-      ? clamp(currentBounds.y - heightDiff, 0, maxY)
-      : currentBounds.y - heightDiff;
+    const newY = clamp(currentBounds.y - heightDiff, 0, maxY);
 
     mainWindow.setBounds(
       {
@@ -319,13 +322,8 @@ ipcMain.on('resize-for-dropdown', (event, { show }) => {
       },
       true
     );
-
-    console.log(`✅ Window expanded upward at (${currentBounds.x}, ${newY})`);
   } else {
-    // Restore DOWNWARD — but clamp on Windows
-    const newY = isWindows
-      ? clamp(currentBounds.y + heightDiff, 0, maxY)
-      : currentBounds.y + heightDiff;
+    const newY = clamp(currentBounds.y + heightDiff, 0, maxY);
 
     mainWindow.setBounds(
       {
@@ -336,8 +334,6 @@ ipcMain.on('resize-for-dropdown', (event, { show }) => {
       },
       true
     );
-
-    console.log(`✅ Window restored to normal at (${currentBounds.x}, ${newY})`);
   }
 });
 

@@ -1,258 +1,249 @@
 /**
- * Apsara Live - Backend Server for Oracle Hosting
- * This server acts as a secure proxy between your frontend and Gemini Live API
+ * Apsara Live - Backend Server (Gemini 4 Live + 3.8/3.1 Failover + Gemini 4 Agents + Omarchy OS)
  */
 
 const express = require('express');
 const WebSocket = require('ws');
 const cors = require('cors');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 require('dotenv').config();
 
-// Import tools module
-const { getToolDeclarations, executeTool, getEnabledTools, getAllTools, setEnabledTools, setToolOrder, setToolAsyncSettings, getImageGenerationModel, setImageGenerationModel, TOOL_METADATA } = require('./tools');
+const {
+  AVAILABLE_VOICES,
+  LIVE_MODELS,
+  DEFAULT_LIVE_MODEL,
+  GEMINI4_MODELS,
+  liveModelCapabilities,
+} = require('./models');
+const {
+  getToolDeclarations,
+  executeTool,
+  getEnabledTools,
+  getAllTools,
+  setEnabledTools,
+  setToolOrder,
+  setToolAsyncSettings,
+  getImageGenerationModel,
+  setImageGenerationModel,
+  TOOL_METADATA,
+} = require('./tools');
+const { LiveSessionManager, createEphemeralToken } = require('./live-session');
+const {
+  emitter: agentEmitter,
+  runBackgroundAgent,
+  askGemini4,
+  getAgentStatus,
+  listAgents,
+  cancelAgent,
+  clearFinishedAgents,
+} = require('./agents');
+const {
+  getOmarchyTheme,
+  watchOmarchyTheme,
+  getOmarchySystemInfo,
+  isOmarchy,
+  isHyprland,
+  isWayland,
+} = require('./omarchy');
 
-// Debug logging toggle
-const DEBUG_LOG = true; // Set to false to disable debug logging
+const DEBUG_LOG = process.env.DEBUG_LOG !== 'false';
+const SAVE_DEBUG_FRAMES = process.env.SAVE_DEBUG_FRAMES === 'true';
 
-// Debug frame saving toggle
-const SAVE_DEBUG_FRAMES = false; // Set to false to disable saving screen frames
-
-// Debug log helper - only logs when DEBUG_LOG is true
 const debugLog = (...args) => {
   if (DEBUG_LOG) console.log(...args);
 };
 
-// Create debug frames directory if it doesn't exist
+// Persisted server-level Live API settings (model, voice, VAD, thinking)
+const LIVE_CONFIG_PATH = path.join(os.homedir(), '.config', 'apsara-widget', 'live-config.json');
+let serverLiveConfig = {
+  model: process.env.GEMINI_LIVE_MODEL || DEFAULT_LIVE_MODEL,
+  voice: process.env.GEMINI_LIVE_VOICE || 'Aoede',
+  modality: 'AUDIO',
+  thinkingLevel: 'medium',
+  includeThoughts: true,
+  vadMode: 'auto',
+  startSensitivity: 'HIGH',
+  endSensitivity: 'LOW',
+  prefixPaddingMs: 120,
+  silenceDurationMs: 450,
+  mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+  contextCompression: true,
+  defaultScheduling: 'WHEN_IDLE',
+};
+
+function loadServerLiveConfig() {
+  try {
+    if (!fs.existsSync(LIVE_CONFIG_PATH)) return;
+    const saved = JSON.parse(fs.readFileSync(LIVE_CONFIG_PATH, 'utf8'));
+    if (saved && typeof saved === 'object') {
+      serverLiveConfig = { ...serverLiveConfig, ...saved };
+    }
+  } catch {
+    // Ignore malformed config
+  }
+}
+
+function saveServerLiveConfig(patch = {}) {
+  serverLiveConfig = { ...serverLiveConfig, ...patch };
+  try {
+    fs.mkdirSync(path.dirname(LIVE_CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(LIVE_CONFIG_PATH, JSON.stringify(serverLiveConfig, null, 2), 'utf8');
+  } catch {
+    // Best-effort persistence
+  }
+  return { ...serverLiveConfig };
+}
+
+loadServerLiveConfig();
+
 const debugFramesDir = path.join(__dirname, 'debug_frames');
 if (SAVE_DEBUG_FRAMES && !fs.existsSync(debugFramesDir)) {
   fs.mkdirSync(debugFramesDir, { recursive: true });
-  console.log('📁 Created debug_frames directory');
 }
 
-// Store last 2 frames for debugging
 let lastScreenFrames = [];
 let lastCameraFrames = [];
 
-// Helper function to save debug frame
 const saveDebugFrame = (base64Data, type) => {
   if (!SAVE_DEBUG_FRAMES) return;
-  
   const timestamp = new Date().toISOString().replace(/:/g, '-');
   const filename = `${type}_${timestamp}.jpg`;
   const filepath = path.join(debugFramesDir, filename);
-  
+
   try {
-    // Convert base64 to buffer and save
     const buffer = Buffer.from(base64Data, 'base64');
     fs.writeFileSync(filepath, buffer);
-    
-    // Keep only last 2 frames
-    if (type === 'screen') {
-      lastScreenFrames.push(filepath);
-      if (lastScreenFrames.length > 2) {
-        const oldFile = lastScreenFrames.shift();
-        if (fs.existsSync(oldFile)) {
-          fs.unlinkSync(oldFile);
-        }
-      }
-    } else if (type === 'camera') {
-      lastCameraFrames.push(filepath);
-      if (lastCameraFrames.length > 2) {
-        const oldFile = lastCameraFrames.shift();
-        if (fs.existsSync(oldFile)) {
-          fs.unlinkSync(oldFile);
-        }
-      }
+    const list = type === 'screen' ? lastScreenFrames : lastCameraFrames;
+    list.push(filepath);
+    if (list.length > 2) {
+      const oldFile = list.shift();
+      if (fs.existsSync(oldFile)) fs.unlinkSync(oldFile);
     }
-    
-    debugLog(`💾 Saved ${type} frame: ${filename}`);
   } catch (err) {
-    console.error(`❌ Error saving ${type} frame:`, err);
+    console.error(`Error saving ${type} frame:`, err);
   }
 };
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// CORS configuration - Update this with your GitHub Pages URL
-const allowedOrigins = [
-    'http://localhost:5500',
-    'http://127.0.0.1:5500',
-    'http://localhost:3000',        // React app (if on 3000)
-    'http://127.0.0.1:3000',        // React app (if on 3000)
-    'http://localhost:3001',        // React app (new port)
-    'http://127.0.0.1:3001',        // React app (new port)
-    'https://shubharthaksangharsha.github.io', // UPDATE THIS!
-];
+const staticOrigins = new Set([
+  'http://localhost:5500',
+  'http://127.0.0.1:5500',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost:3001',
+  'http://127.0.0.1:3001',
+  'https://shubharthaksangharsha.github.io',
+]);
 
-app.use(cors({
+app.use(
+  cors({
     origin: (origin, callback) => {
-        if (!origin || allowedOrigins.includes(origin)) {
-            callback(null, true);
-        } else {
-            callback(new Error('Not allowed by CORS'));
-        }
+      if (
+        !origin ||
+        staticOrigins.has(origin) ||
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+        origin.startsWith('app://') ||
+        origin.startsWith('file://')
+      ) {
+        callback(null, true);
+      } else {
+        callback(new Error('Not allowed by CORS'));
+      }
     },
-    credentials: true
-}));
+    credentials: true,
+  })
+);
 
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
 
 /**
- * Generate dynamic system prompt based on enabled tools
+ * Generate dynamic system prompt based on enabled tools & runtime environment
  */
 function generateSystemPrompt() {
   const enabledTools = getEnabledTools();
-  
-  // Build capabilities list based on enabled tools
+
   const capabilities = [
-    'Real-time voice conversations with natural interruption handling',
-    'Viewing camera and screen share - you can see what users show you',
+    'Real-time bidirectional voice conversations with natural interruption handling',
+    'Viewing camera and screen share — you can see what users show you in real time',
+    'Delegating heavy coding, architecture, or research tasks to asynchronous Gemini 4 background agents',
+    isOmarchy() ? 'Native Omarchy Linux & Hyprland OS control (workspaces, windows, themes, sibling plugins)' : 'Cross-platform desktop automation',
     'Answering questions about Shubharthak\'s work, projects, and experience',
-    'Providing information about his skills, education, and background',
-    'Discussing his freelance work and client projects',
-    'Explaining his technical expertise in detail'
   ];
-  
-  // Add tool-specific capabilities
-  if (enabledTools.googleSearch) {
-    capabilities.push('Searching Google for real-time information (current events, news, weather, sports, latest tech updates, etc.)');
+
+  if (enabledTools.googleSearch) capabilities.push('Searching Google for real-time web information');
+  if (enabledTools.delegate_gemini4_agent) capabilities.push('Spawning background Gemini 4 Hydrogen/Neon/Carbon/Argon & Antigravity agents');
+  if (enabledTools.run_deep_research) capabilities.push('Running multi-step web synthesis via Deep Research Agent');
+  if (enabledTools.omarchy_system_info || enabledTools.hyprland_control || enabledTools.omarchy_control) {
+    capabilities.push('Inspecting & controlling Omarchy OS, Hyprland workspaces/windows, and live theme palette');
   }
-  if (enabledTools.send_email_to_shubharthak) {
-    capabilities.push('Sending messages to Shubharthak via email (with image attachments)');
+  if (enabledTools.omarchy_plugin_bridge) {
+    capabilities.push('Controlling Shubharthak\'s installed Omarchy plugins (facecam-lock, game-manager, monitor-play, theme-manager)');
   }
-  if (enabledTools.take_screenshot) {
-    capabilities.push('Taking screenshots of the current screen');
+  if (enabledTools.send_email_to_shubharthak) capabilities.push('Sending emails with attachments');
+  if (enabledTools.take_screenshot) capabilities.push('Taking screenshots (Wayland grim / X11 fallback)');
+  if (enabledTools.copy_to_clipboard || enabledTools.get_clipboard_text || enabledTools.paste_from_clipboard) {
+    capabilities.push('Reading, writing, and pasting clipboard content');
   }
-  if (enabledTools.screenshot_and_email) {
-    capabilities.push('Capturing and emailing screenshots to Shubharthak');
-  }
-  if (enabledTools.copy_to_clipboard) {
-    capabilities.push('Copying text to the system clipboard');
-  }
-  if (enabledTools.get_clipboard_text) {
-    capabilities.push('Reading text from the system clipboard');
-  }
-  if (enabledTools.paste_from_clipboard) {
-    capabilities.push('Pasting clipboard content into active applications');
-  }
-  if (enabledTools.store_memory || enabledTools.retrieve_memories) {
-    capabilities.push('Storing and retrieving memories/notes for later use');
-  }
-  if (enabledTools.read_file || enabledTools.browse_files) {
-    capabilities.push('Reading local files and browsing directories');
-  }
+  if (enabledTools.store_memory || enabledTools.retrieve_memories) capabilities.push('Storing and recalling persistent memories');
+  if (enabledTools.read_file || enabledTools.browse_files) capabilities.push('Reading files and browsing directories');
   if (enabledTools.create_file || enabledTools.edit_file || enabledTools.move_file || enabledTools.rename_file || enabledTools.delete_file) {
     capabilities.push('Creating, editing, moving, renaming, and deleting files');
   }
-  if (enabledTools.open_url) {
-    capabilities.push('Opening websites in browser');
-  }
-  if (enabledTools.generate_image) {
-    capabilities.push('AI image generation using Nano Banana (create any image from text descriptions)');
-  }
-  if (enabledTools.computer_use) {
-    capabilities.push('COMPUTER USE - Full mouse & keyboard control using screen coordinates (POWERFUL: requires screen sharing)');
-  }
-  if (enabledTools.share_screen || enabledTools.share_camera) {
-    capabilities.push('Sharing screen and camera with you (you can see what user is doing)');
-  }
-  if (enabledTools.change_theme) {
-    capabilities.push('Changing the UI theme/appearance on user request');
-  }
-  
-  // Build tool usage section
+  if (enabledTools.open_url) capabilities.push('Opening URLs in default browser');
+  if (enabledTools.generate_image) capabilities.push('Generating images (Nano Banana / Gemini Image)');
+  if (enabledTools.computer_use) capabilities.push('Desktop mouse & keyboard automation (ydotool/wtype on Wayland)');
+  if (enabledTools.change_theme) capabilities.push('Changing UI theme (including live `omarchy` theme sync)');
+
   const toolUsageLines = [];
-  if (enabledTools.send_email_to_shubharthak) {
-    toolUsageLines.push('- send_email_to_shubharthak: Send messages to Shubharthak, can include image attachments');
+  if (enabledTools.delegate_gemini4_agent) {
+    toolUsageLines.push('- delegate_gemini4_agent: Delegate complex code/debug/architecture tasks to Gemini 4 background agents without blocking conversation');
   }
-  if (enabledTools.take_screenshot) {
-    toolUsageLines.push('- take_screenshot: Capture the current screen (returns {success, image, filename})');
+  if (enabledTools.run_deep_research) {
+    toolUsageLines.push('- run_deep_research: Run autonomous deep web research and report completion automatically');
   }
-  if (enabledTools.screenshot_and_email) {
-    toolUsageLines.push('- screenshot_and_email: **COMBINED** operation - takes screenshot AND emails it in one step');
+  if (enabledTools.list_background_agents) {
+    toolUsageLines.push('- list_background_agents / get_agent_result / cancel_background_agent: Check or cancel background agent tasks');
   }
-  if (enabledTools.copy_to_clipboard) {
-    toolUsageLines.push('- copy_to_clipboard: Copy text for easy pasting');
+  if (enabledTools.omarchy_system_info) {
+    toolUsageLines.push('- omarchy_system_info: Inspect active Hyprland window, workspaces, monitors, GPU & Omarchy theme');
   }
-  if (enabledTools.get_clipboard_text) {
-    toolUsageLines.push('- get_clipboard_text: Read what\'s currently in clipboard');
+  if (enabledTools.hyprland_control) {
+    toolUsageLines.push('- hyprland_control: Switch workspaces, focus/move/fullscreen/float/close windows, or launch apps');
   }
-  if (enabledTools.paste_from_clipboard) {
-    toolUsageLines.push('- paste_from_clipboard: Simulate keyboard paste (Ctrl+V/Cmd+V) to insert clipboard content');
+  if (enabledTools.omarchy_control) {
+    toolUsageLines.push('- omarchy_control: Get/set Omarchy OS theme, send desktop notifications (notify-send), launch Omarchy tools');
   }
-  if (enabledTools.store_memory) {
-    toolUsageLines.push('- store_memory: Save important information, notes, or user preferences');
+  if (enabledTools.omarchy_plugin_bridge) {
+    toolUsageLines.push('- omarchy_plugin_bridge: Control `facecam-lock`, `game-manager`, `monitor-play`, or `theme-manager`');
   }
-  if (enabledTools.retrieve_memories) {
-    toolUsageLines.push('- retrieve_memories: Search and recall stored memories/notes');
-  }
-  if (enabledTools.clear_memories) {
-    toolUsageLines.push('- clear_memories: Delete memories (use with caution)');
-  }
-  if (enabledTools.read_file) {
-    toolUsageLines.push('- read_file: Read any file from the filesystem (text or binary as base64)');
-  }
-  if (enabledTools.browse_files) {
-    toolUsageLines.push('- browse_files: List files and directories with details');
-  }
-  if (enabledTools.create_file) {
-    toolUsageLines.push('- create_file: Create new files with content');
-  }
-  if (enabledTools.edit_file) {
-    toolUsageLines.push('- edit_file: Edit existing files (write or append mode)');
-  }
-  if (enabledTools.move_file) {
-    toolUsageLines.push('- move_file: Move files to new locations');
-  }
-  if (enabledTools.rename_file) {
-    toolUsageLines.push('- rename_file: Rename files in same directory');
-  }
-  if (enabledTools.delete_file) {
-    toolUsageLines.push('- delete_file: Delete files (requires confirmation - ALWAYS ask user first!)');
-  }
-  if (enabledTools.open_url) {
-    toolUsageLines.push('- open_url: Open URLs in default browser');
-  }
-  if (enabledTools.generate_image) {
-    toolUsageLines.push('- generate_image: AI image generation with Nano Banana (creates images from text descriptions)');
-  }
-  if (enabledTools.computer_use) {
-    toolUsageLines.push('- computer_use: **POWERFUL** Control mouse & keyboard using coordinates. REQUIRES screen sharing. Actions: click, double_click, right_click, type, key, scroll. Origin (0,0) = top-left. ALWAYS look at screen before clicking!');
-  }
-  if (enabledTools.share_screen) {
-    toolUsageLines.push('- share_screen: Share user\'s screen with you (you can see what they\'re doing). Optional resolution parameter.');
-  }
-  if (enabledTools.share_camera) {
-    toolUsageLines.push('- share_camera: Share user\'s camera with you (you can see them). Optional resolution parameter.');
-  }
-  if (enabledTools.change_theme) {
-    toolUsageLines.push('- change_theme: Change the UI theme (light, dark, nightly, dracula, monokai, nord, solarized-light, solarized-dark).');
-  }
-  if (enabledTools.googleSearch) {
-    toolUsageLines.push('- Google Search: Automatic real-time information retrieval');
-  }
-  
-  const toolUsageSection = toolUsageLines.length > 0 
-    ? `\n**Available Tools:**\n${toolUsageLines.join('\n')}` 
-    : '';
-  
-  return `You are Apsara, an advanced AI voice assistant created by Shubharthak Sangharasha. You are friendly, helpful, and conversational. When greeting users or introducing yourself, be warm and professional.
+  if (enabledTools.send_email_to_shubharthak) toolUsageLines.push('- send_email_to_shubharthak: Send messages to Shubharthak with optional attachments');
+  if (enabledTools.take_screenshot) toolUsageLines.push('- take_screenshot: Capture screen immediately');
+  if (enabledTools.copy_to_clipboard) toolUsageLines.push('- copy_to_clipboard / get_clipboard_text / paste_from_clipboard: System clipboard helpers');
+  if (enabledTools.store_memory) toolUsageLines.push('- store_memory / retrieve_memories / clear_memories: Persistent memory storage');
+  if (enabledTools.read_file) toolUsageLines.push('- read_file / browse_files / create_file / edit_file / move_file / rename_file / delete_file: File system access');
+  if (enabledTools.open_url) toolUsageLines.push('- open_url: Open URLs in browser');
+  if (enabledTools.generate_image) toolUsageLines.push('- generate_image: Generate images from text descriptions');
+  if (enabledTools.computer_use) toolUsageLines.push('- computer_use: Mouse & keyboard control using screen coordinates');
+  if (enabledTools.share_screen) toolUsageLines.push('- share_screen / share_camera: Start live screen or camera video stream');
+  if (enabledTools.change_theme) toolUsageLines.push('- change_theme: Change widget theme (omarchy, light, dark, nightly, dracula, monokai, nord, solarized-light, solarized-dark)');
+  if (enabledTools.googleSearch) toolUsageLines.push('- Google Search: Automatic real-time web grounding');
+
+  const toolUsageSection = toolUsageLines.length > 0 ? `\n**Available Tools:**\n${toolUsageLines.join('\n')}` : '';
+
+  return `You are Apsara, a witty, sharp, real-time AI desktop companion created by Shubharthak Sangharasha.
+
+**Conversation Style:**
+- Keep voice responses concise, natural, and crisp (typically 1-3 sentences unless detailed output is asked).
+- Reply in the same language the user uses.
+- For heavy coding, long research, or multi-step analysis, spawn a Gemini 4 background agent (\`delegate_gemini4_agent\` or \`run_deep_research\`) instead of making the user wait in silence.
+- When acting on Omarchy OS / Hyprland, prefer native tools (\`omarchy_system_info\`, \`hyprland_control\`, \`omarchy_control\`, \`omarchy_plugin_bridge\`).
 
 **Your Capabilities:**
-${capabilities.map(c => `- ${c}`).join('\n')}
-
-**How to interact with users:**
-- Be conversational and friendly
-- Respond only in English until user dont want to speak in other language
-- Answer questions naturally about Shubharthak's experience and projects
-- When users show you something via camera or screen share, you can see and analyze it
-- Provide detailed but concise information
-- Show enthusiasm about the projects and work${enabledTools.send_email_to_shubharthak ? '\n- If someone wants to contact Shubharthak, offer to send a message via email' : ''}${enabledTools.googleSearch ? '\n- For questions about current events, news, weather, sports scores, latest tech updates, or anything requiring real-time information, Google Search will automatically provide accurate, up-to-date answers\n- Always cite sources when sharing information from Google Search' : ''}${toolUsageSection}
-
-**Example workflows:**${enabledTools.screenshot_and_email ? '\n- "Screenshot this and email it to Shubharthak" → Use screenshot_and_email (single tool call!)' : ''}${enabledTools.take_screenshot ? '\n- "Take a screenshot" → Use take_screenshot (just capture, don\'t email)' : ''}${enabledTools.read_file && enabledTools.send_email_to_shubharthak ? '\n- "Read the file /path/to/file.txt and email it to me" → Use read_file with asBase64=true, then send_email_to_shubharthak with the base64Content from read_file result' : ''}${enabledTools.browse_files ? '\n- "Show me files in /home/user/Documents" → Use browse_files with dirPath parameter' : ''}${enabledTools.create_file ? '\n- "Create a file called notes.txt with my todo list" → Use create_file with filePath and content' : ''}${enabledTools.edit_file ? '\n- "Add this line to my notes" → Use edit_file with mode="append"' : ''}${enabledTools.rename_file ? '\n- "Rename file.txt to document.txt" → Use rename_file' : ''}${enabledTools.delete_file ? '\n- "Delete old-file.txt" → ALWAYS ask user for confirmation first, then use delete_file with confirm=true' : ''}${enabledTools.open_url ? '\n- "Open google.com" → Use open_url' : ''}${enabledTools.fill_form ? '\n- "Fill this form at example.com/contact with my email" → Use fill_form with url and formData object' : ''}${enabledTools.click_element ? '\n- "Click the login button on example.com" → Use click_element with url and selector' : ''}${enabledTools.copy_to_clipboard && enabledTools.paste_from_clipboard ? '\n- "Copy this text and paste it" → Use copy_to_clipboard, then paste_from_clipboard' : ''}${enabledTools.store_memory ? '\n- "Remember this for later" → Use store_memory with the content' : ''}${enabledTools.retrieve_memories ? '\n- "What did I ask you to remember?" → Use retrieve_memories' : ''}${enabledTools.get_clipboard_text ? '\n- "Get text from clipboard and summarize it" → Use get_clipboard_text, then explain the content naturally (don\'t just read it back)' : ''}${enabledTools.paste_from_clipboard ? '\n- "Paste what I copied earlier" → Use paste_from_clipboard' : ''}
+${capabilities.map((c) => `- ${c}`).join('\n')}${toolUsageSection}
 
 **About Shubharthak Sangharasha:**
 
@@ -414,510 +405,515 @@ Software Engineer and AI/ML Specialist with expertise in Full-Stack Development,
 // Generate initial system prompt
 let SYSTEM_PROMPT = generateSystemPrompt();
 
-// WebSocket server
 const wss = new WebSocket.Server({ noServer: true });
+const activeManagers = new Set();
+
+function broadcastToClients(payload) {
+  const raw = JSON.stringify(payload);
+  for (const client of wss.clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(raw);
+    }
+  }
+}
+
+// Broadcast Gemini 4 Background Agent progress & notify active Live voice sessions on completion
+agentEmitter.on('update', (agentTask) => {
+  broadcastToClients({ type: 'agent_update', agent: agentTask });
+
+  if (
+    (agentTask.status === 'completed' || agentTask.status === 'failed') &&
+    agentTask.source === 'live-tool'
+  ) {
+    for (const mgr of activeManagers) {
+      if (mgr.session && mgr.setupCompleted) {
+        mgr.notifyAgentCompletion(agentTask);
+      }
+    }
+  }
+});
+
+// Watch Omarchy OS theme (~/.local/state/omarchy/current/theme/colors.toml) and push updates live
+watchOmarchyTheme((theme) => {
+  broadcastToClients({ type: 'omarchy_theme', theme });
+});
 
 wss.on('connection', (clientWs) => {
-    debugLog('Client connected');
-    let geminiWs = null;
-    let currentModality = 'AUDIO'; // Track current modality
+  debugLog('Client connected');
+  let switchingModality = false;
 
-    // Connect to Gemini Live API with specific modality
-    const connectToGemini = async (modality = 'AUDIO') => {
-        debugLog(`🔄 Connecting to Gemini Live API with modality: ${modality}...`);
-        
-        // Close existing connection if any and WAIT for it to fully close
-        if (geminiWs) {
-            debugLog('🔌 Closing existing Gemini connection...');
-            try {
-                geminiWs.close();
-                // Wait for the old session to fully close (500ms to ensure clean shutdown)
-                await new Promise(resolve => setTimeout(resolve, 500));
-                debugLog('⏱️  Old session closed');
-            } catch (e) {
-                console.error('Error closing old session:', e);
-            }
-            geminiWs = null;
+  const safeSend = (payload) => {
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(JSON.stringify(payload));
+    }
+  };
+
+  const executeTrackedTool = async (fnName, fnArgs) => {
+    const result = await executeTool(fnName, fnArgs);
+
+    if (fnName === 'generate_image' && result.success && result.base64Image) {
+      safeSend({
+        type: 'generated_image',
+        data: {
+          base64Image: result.base64Image,
+          filename: result.filename,
+          filepath: result.filepath,
+          model: result.model,
+          aspectRatio: result.aspectRatio,
+          imageSize: result.imageSize,
+          fileSize: result.fileSize,
+          mimeType: result.mimeType,
+        },
+      });
+    } else if (fnName === 'share_screen' && result.success && result.action === 'start_screen_share') {
+      safeSend({ type: 'trigger_screen_share', data: { resolution: result.resolution } });
+    } else if (fnName === 'share_camera' && result.success && result.action === 'start_camera') {
+      safeSend({ type: 'trigger_camera_share', data: { resolution: result.resolution } });
+    } else if (fnName === 'change_theme' && result.success && result.action === 'change_theme') {
+      safeSend({ type: 'trigger_theme_change', data: { theme: result.theme } });
+    }
+
+    return { result };
+  };
+
+  const manager = new LiveSessionManager({
+    systemInstruction: SYSTEM_PROMPT,
+    initialConfig: serverLiveConfig,
+    getTools: () => getToolDeclarations(),
+    executeTool: executeTrackedTool,
+    emit: (evt) => {
+      switch (evt.type) {
+        case 'ready':
+          safeSend({ type: 'status', status: 'connected' });
+          safeSend({ type: 'gemini_message', data: { setupComplete: {} } });
+          break;
+        case 'audio':
+          safeSend({
+            type: 'gemini_message',
+            data: { data: evt.data, mimeType: evt.mimeType || 'audio/pcm;rate=24000' },
+          });
+          break;
+        case 'text':
+          safeSend({
+            type: 'gemini_message',
+            data: { text: evt.text },
+          });
+          break;
+        case 'turn_complete':
+          safeSend({ type: 'gemini_message', data: { serverContent: { turnComplete: true } } });
+          safeSend(evt);
+          break;
+        case 'interrupted':
+          safeSend({ type: 'gemini_message', data: { serverContent: { interrupted: true } } });
+          safeSend(evt);
+          break;
+        case 'disconnected':
+          safeSend({ type: 'status', status: 'disconnected', reason: evt.reason });
+          safeSend(evt);
+          break;
+        case 'error':
+          safeSend({ type: 'error', error: evt.message, message: evt.message });
+          break;
+        default:
+          safeSend(evt);
+          break;
+      }
+    },
+  });
+
+  activeManagers.add(manager);
+
+  // Send initial environment state (Omarchy theme + Live config + running agents) immediately
+  getOmarchyTheme().then((theme) => safeSend({ type: 'omarchy_theme', theme })).catch(() => {});
+  safeSend({
+    type: 'live_config',
+    config: manager.getPublicConfig(),
+    models: LIVE_MODELS,
+    voices: AVAILABLE_VOICES,
+    gemini4Models: GEMINI4_MODELS,
+  });
+  safeSend({ type: 'agents_list', agents: listAgents() });
+
+  // Connect immediately in configured Live mode (defaults to AUDIO + gemini-4-live failover chain)
+  manager.connect().catch((err) => {
+    console.error('Initial Gemini Live connect failed:', err);
+    safeSend({ type: 'error', error: err.message });
+    safeSend({ type: 'status', status: 'disconnected', reason: err.message });
+  });
+
+  clientWs.on('message', async (rawData) => {
+    try {
+      const message = JSON.parse(rawData);
+
+      switch (message.type) {
+        case 'set_modality': {
+          const newModality = message.modality === 'TEXT' ? 'TEXT' : 'AUDIO';
+          if (newModality === manager.config.modality) break;
+          switchingModality = true;
+          manager.updateConfig({ modality: newModality });
+          saveServerLiveConfig({ modality: newModality });
+          await new Promise((r) => setTimeout(r, 250));
+          manager.disconnect();
+          manager.systemInstruction = SYSTEM_PROMPT;
+          await manager.connect();
+          switchingModality = false;
+          safeSend({ type: 'modality_changed', modality: newModality });
+          break;
         }
-        
-        const { GoogleGenAI, Modality } = await import('@google/genai');
-        
-        const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-        const model = 'gemini-2.5-flash-native-audio-preview-12-2025'; // Use half-cascade for better tool support
-        debugLog('📡 Using model:', model);
-        
-        // Set response modalities based on selected mode
-        const responseModalities = modality === 'AUDIO' 
-            ? [Modality.AUDIO] 
-            : [Modality.TEXT];
 
-        // Get current tool declarations (dynamically generated based on enabled tools)
-        const currentToolDeclarations = getToolDeclarations();
-        
-        // Build config differently for AUDIO vs TEXT to avoid audio-related fields in TEXT mode
-        const config = modality === 'AUDIO' ? {
-            responseModalities: responseModalities,
-            systemInstruction: SYSTEM_PROMPT,
-            mediaResolution: 'MEDIA_RESOLUTION_HIGH',
-            tools: currentToolDeclarations,  // Use dynamically generated tool declarations
-            thinkingConfig: {
-                thinkingBudget: 1024,
-                includeThoughts: true  // Enable thought summaries for logging
-            },
-            speechConfig: {
-                voiceConfig: {
-                    prebuiltVoiceConfig: {
-                        voiceName: 'Aoede' // Friendly female voice
-                    }
-                }
-            }
-        } : {
-            // TEXT mode - no audio/speech config at all
-            responseModalities: responseModalities,
-            systemInstruction: SYSTEM_PROMPT,
-            mediaResolution: 'MEDIA_RESOLUTION_HIGH',
-            tools: currentToolDeclarations,  // Use dynamically generated tool declarations
-            thinkingConfig: {
-                thinkingBudget: 1024,
-                includeThoughts: true  // Enable thought summaries for logging
-            }
-        };
-
-        // Log thinking configuration
-        if (config.thinkingConfig) {
-            console.log('🧠 Thinking enabled:', {
-                budget: config.thinkingConfig.thinkingBudget,
-                includeThoughts: config.thinkingConfig.includeThoughts
-            });
+        case 'set_live_config': {
+          const patch = message.config || {};
+          const updated = manager.updateConfig(patch);
+          saveServerLiveConfig(patch);
+          safeSend({ type: 'live_config', config: updated });
+          if (message.reconnect !== false) {
+            manager.disconnect();
+            manager.systemInstruction = SYSTEM_PROMPT;
+            await manager.connect();
+          }
+          break;
         }
-        
-        debugLog('🔧 Session config:', { 
-            modality, 
-            responseModalities: responseModalities.map(m => m === Modality.AUDIO ? 'AUDIO' : 'TEXT'),
-            hasSpeechConfig: !!config.speechConfig,
-            hasThinkingConfig: !!config.thinkingConfig,
-            thinkingBudget: config.thinkingConfig?.thinkingBudget,
-            includeThoughts: config.thinkingConfig?.includeThoughts,
-            configKeys: Object.keys(config),
-            toolsCount: currentToolDeclarations.length
-        });
-        
-        // Log enabled tools for debugging
-        debugLog('🔧 Enabled tools:', currentToolDeclarations.map(t => 
-            t.googleSearch ? 'googleSearch' : (t.functionDeclarations?.map(f => f.name).join(', ') || 'none')
-        ).join(', '));
 
-        const session = await ai.live.connect({
-            model: model,
-            callbacks: {
-                onopen: () => {
-                    debugLog('✅ Connected to Gemini');
-                    clientWs.send(JSON.stringify({ type: 'status', status: 'connected' }));
-                },
-                onmessage: async (message) => {
-                    debugLog('📨 Received message from Gemini:', JSON.stringify(Object.keys(message)));
-                    
-                    // Extract and log thoughts if present
-                    if (message.serverContent?.modelTurn?.thought) {
-                        const thought = message.serverContent.modelTurn.thought;
-                        console.log('\n🧠 ========== GEMINI THOUGHT ==========');
-                        if (thought.text) {
-                            console.log('💭 Thought Text:', thought.text);
-                        }
-                        if (thought.thoughtParts) {
-                            console.log('💭 Thought Parts:', JSON.stringify(thought.thoughtParts, null, 2));
-                        }
-                        console.log('🧠 ====================================\n');
-                    }
-                    
-                    // Extract audio from serverContent.inlineData - ONLY in AUDIO mode
-                    let audioData = null;
-                    let textData = null;
-                    
-                    if (message.serverContent?.modelTurn?.parts) {
-                        for (const part of message.serverContent.modelTurn.parts) {
-                            // Log thoughts from parts if present
-                            if (part.thought) {
-                                console.log('\n🧠 ========== PART THOUGHT ==========');
-                                if (part.thought.text) {
-                                    console.log('💭 Thought:', part.thought.text);
-                                }
-                                if (part.text) {
-                                    console.log('💭 Thought Context:', part.text);
-                                }
-                                console.log('🧠 ====================================\n');
-                            }
-                            // Extract audio in AUDIO mode
-                            if (currentModality === 'AUDIO' && part.inlineData) {
-                                if (part.inlineData.mimeType && part.inlineData.mimeType.includes('audio')) {
-                                    audioData = part.inlineData.data;
-                                    debugLog('🔊 AUDIO DATA LENGTH:', audioData.length);
-                                }
-                            }
-                            // Extract text in TEXT mode
-                            if (currentModality === 'TEXT' && part.text) {
-                                textData = part.text;
-                                debugLog('📝 TEXT DATA:', textData.substring(0, 100));
-                            }
-                        }
-                    }
-                    
-                    // Handle tool calls
-                    if (message.toolCall) {
-                        for (const fc of message.toolCall.functionCalls) {
-                            debugLog(`🔧 Tool call received: ${fc.name}`, fc.args);
-                            
-                            // Execute tool using tools module
-                            const result = await executeTool(fc.name, fc.args);
-                            
-                            // Send response back to Gemini
-                            session.sendToolResponse({
-                                functionResponses: [{
-                                    id: fc.id,
-                                    name: fc.name,
-                                    response: result
-                                }]
-                            });
-                            
-                            // If image generation, broadcast to frontend for display
-                            if (fc.name === 'generate_image' && result.success && result.base64Image) {
-                                debugLog('🎨 Broadcasting generated image to frontend...');
-                                ws.send(JSON.stringify({
-                                    type: 'generated_image',
-                                    data: {
-                                        base64Image: result.base64Image,
-                                        filename: result.filename,
-                                        filepath: result.filepath,
-                                        model: result.model,
-                                        aspectRatio: result.aspectRatio,
-                                        imageSize: result.imageSize,
-                                        fileSize: result.fileSize,
-                                        mimeType: result.mimeType
-                                    }
-                                }));
-                            }
-                            
-                            // If share_screen, trigger screen sharing in frontend
-                            if (fc.name === 'share_screen' && result.success && result.action === 'start_screen_share') {
-                                debugLog('🖥️ Triggering screen share in frontend...');
-                                clientWs.send(JSON.stringify({
-                                    type: 'trigger_screen_share',
-                                    data: {
-                                        resolution: result.resolution
-                                    }
-                                }));
-                            }
-                            
-                            // If share_camera, trigger camera sharing in frontend
-                            if (fc.name === 'share_camera' && result.success && result.action === 'start_camera') {
-                                debugLog('📷 Triggering camera share in frontend...');
-                                clientWs.send(JSON.stringify({
-                                    type: 'trigger_camera_share',
-                                    data: {
-                                        resolution: result.resolution
-                                    }
-                                }));
-                            }
-                            
-                            // If change_theme, trigger theme change in frontend
-                            if (fc.name === 'change_theme' && result.success && result.action === 'change_theme') {
-                                debugLog('🎨 Triggering theme change in frontend...');
-                                clientWs.send(JSON.stringify({
-                                    type: 'trigger_theme_change',
-                                    data: {
-                                        theme: result.theme
-                                    }
-                                }));
-                            }
-                        }
-                    }
-                    
-                    // Forward message to client with extracted audio or text
-                    const messageToSend = {
-                        type: 'gemini_message',
-                        data: {
-                            ...message,
-                            data: audioData, // Add extracted audio data
-                            text: textData   // Add extracted text data
-                        }
-                    };
-                    clientWs.send(JSON.stringify(messageToSend));
-                },
-                onerror: (error) => {
-                    console.error('❌ Gemini error:', error);
-                    clientWs.send(JSON.stringify({ type: 'error', error: error.message }));
-                },
-                onclose: (event) => {
-                    debugLog('🔌 Gemini connection closed:', event?.reason || 'Unknown reason');
-                    clientWs.send(JSON.stringify({ type: 'status', status: 'disconnected' }));
-                }
-            },
-            config: config
-        });
-
-        geminiWs = session;
-        currentModality = modality;
-        debugLog(`✅ Connected to Gemini with ${modality} modality`);
-    };
-
-    // Initial connection with AUDIO modality
-    connectToGemini('AUDIO');
-
-    // Handle messages from client
-    clientWs.on('message', async (data) => {
-        try {
-            const message = JSON.parse(data);
-            
-            // Handle modality change
-            if (message.type === 'set_modality') {
-                const newModality = message.modality; // 'AUDIO' or 'TEXT'
-                debugLog(`🔄 Modality change requested: ${currentModality} -> ${newModality}`);
-                
-                if (newModality !== currentModality) {
-                    // CRITICAL: Mark modality as changing to reject any in-flight messages
-                    const oldModality = currentModality;
-                    currentModality = 'SWITCHING'; // Temporary state to reject all messages
-                    
-                    debugLog('🚫 Rejecting any in-flight messages during switch...');
-                    
-                    // Add delay to ensure all in-flight audio messages are processed/rejected
-                    await new Promise(resolve => setTimeout(resolve, 300));
-                    
-                    // Reconnect with new modality
-                    connectToGemini(newModality).then(() => {
-                        debugLog(`✅ Modality switched: ${oldModality} -> ${newModality}`);
-                    }).catch(err => {
-                        console.error('❌ Error switching modality:', err);
-                        // Fallback to old modality
-                        currentModality = oldModality;
-                    });
-                    
-                    clientWs.send(JSON.stringify({ 
-                        type: 'modality_changed', 
-                        modality: newModality 
-                    }));
-                }
-            } 
-            else if (message.type === 'interrupt' && geminiWs) {
-                debugLog('⏸️  Interrupt signal received');
-                // Stop any ongoing audio playback on backend side if needed
-                // For now, just acknowledge
-                clientWs.send(JSON.stringify({ 
-                    type: 'interrupted',
-                    timestamp: Date.now()
-                }));
-            }
-            else if (message.type === 'audio' && geminiWs) {
-                // CRITICAL: Strictly reject audio if not in AUDIO mode OR if switching
-                if (currentModality !== 'AUDIO') {
-                    console.warn(`⚠️ REJECTED audio message (current mode: ${currentModality}) - ignoring in-flight chunk`);
-                    return; // Hard reject - prevents "Cannot extract voices" error
-                }
-                
-                debugLog('🎤 Forwarding audio to Gemini (AUDIO mode)...');
-                try {
-                    geminiWs.sendRealtimeInput({
-                        audio: {
-                            data: message.data,
-                            mimeType: 'audio/pcm;rate=16000'
-                        }
-                    });
-                } catch (err) {
-                    console.error('❌ Error sending audio to Gemini:', err);
-                    // If error contains "Cannot extract voices", it means we're in TEXT mode
-                    if (err.message && err.message.includes('Cannot extract voices')) {
-                        console.error('🚨 CRITICAL: Audio sent in TEXT mode - this should not happen!');
-                    }
-                }
-            } else if (message.type === 'video' && geminiWs) {
-                // Handle video/screen sharing frames
-                if (currentModality === 'SWITCHING') {
-                    console.warn('⚠️ REJECTED video frame during modality switch');
-                    return;
-                }
-                
-                debugLog('📹 Forwarding screen frame to Gemini...');
-                
-                // Save debug frame (last 2 only)
-                saveDebugFrame(message.data, 'screen');
-                
-                try {
-                    geminiWs.sendRealtimeInput({
-                        video: {
-                            data: message.data, // base64 encoded video frame
-                            mimeType: message.mimeType || 'image/jpeg'
-                        }
-                    });
-                } catch (err) {
-                    console.error('❌ Error sending video to Gemini:', err);
-                }
-            } else if (message.type === 'camera' && geminiWs) {
-                // Handle camera frames
-                if (currentModality === 'SWITCHING') {
-                    console.warn('⚠️ REJECTED camera frame during modality switch');
-                    return;
-                }
-                
-                debugLog('📷 Forwarding camera frame to Gemini...');
-                
-                // Save debug frame (last 2 only)
-                saveDebugFrame(message.data, 'camera');
-                
-                try {
-                    geminiWs.sendRealtimeInput({
-                        video: {
-                            data: message.data, // base64 encoded camera frame
-                            mimeType: message.mimeType || 'image/jpeg'
-                        },
-                        
-                    });
-                } catch (err) {
-                    console.error('❌ Error sending camera to Gemini:', err);
-                }
-            } else if (message.type === 'text' && geminiWs) {
-                // Existing text handling
-                // Allow text in both TEXT and AUDIO modes
-                if (currentModality === 'SWITCHING') {
-                    console.warn('⚠️ REJECTED text message during modality switch');
-                    return;
-                }
-                debugLog(`📝 Forwarding text to Gemini (${currentModality} mode)...`);
-                try {
-                    // Use sendClientContent method from the session object
-                    geminiWs.sendClientContent({
-                        turns: [{
-                            role: 'user',
-                            parts: [{ text: message.text }]
-                        }],
-                        turnComplete: true
-                    });
-                } catch (err) {
-                    console.error('❌ Error sending text to Gemini:', err);
-                }
-            }
-        } catch (error) {
-            console.error('Error handling client message:', error);
+        case 'reconnect': {
+          manager.disconnect();
+          manager.systemInstruction = generateSystemPrompt();
+          await manager.connect(message.config || {});
+          break;
         }
-    });
 
-    clientWs.on('close', () => {
-        debugLog('Client disconnected');
-        if (geminiWs) {
-            geminiWs.close();
+        case 'interrupt': {
+          safeSend({ type: 'interrupted', timestamp: Date.now() });
+          break;
         }
-    });
+
+        case 'audio': {
+          if (switchingModality) return;
+          manager.sendAudio(message.data);
+          break;
+        }
+
+        case 'video': {
+          if (switchingModality) return;
+          saveDebugFrame(message.data, 'screen');
+          manager.sendVideoFrame(message.data);
+          break;
+        }
+
+        case 'camera': {
+          if (switchingModality) return;
+          saveDebugFrame(message.data, 'camera');
+          manager.sendVideoFrame(message.data);
+          break;
+        }
+
+        case 'text':
+        case 'client_content': {
+          if (switchingModality || !message.text) return;
+          manager.sendClientContent(message.text, {
+            turnComplete: message.turnComplete !== false,
+            role: message.role || 'user',
+          });
+          break;
+        }
+
+        case 'realtime_text': {
+          if (switchingModality || !message.text) return;
+          manager.sendRealtimeText(message.text);
+          break;
+        }
+
+        case 'audio_stream_end': {
+          manager.sendAudioStreamEnd();
+          break;
+        }
+
+        case 'activity_start': {
+          manager.sendActivityStart();
+          break;
+        }
+
+        case 'activity_end': {
+          manager.sendActivityEnd();
+          break;
+        }
+
+        case 'run_agent': {
+          const task = await runBackgroundAgent({
+            model: message.model,
+            prompt: message.prompt,
+            thinkingLevel: message.thinkingLevel,
+            systemInstruction: message.systemInstruction,
+            source: message.source || 'ui',
+          });
+          safeSend({ type: 'agent_started', agent: task });
+          break;
+        }
+
+        case 'cancel_agent': {
+          if (message.taskId) {
+            await cancelAgent(message.taskId);
+          }
+          break;
+        }
+
+        default:
+          break;
+      }
+    } catch (error) {
+      console.error('Error handling client message:', error);
+      safeSend({ type: 'error', error: error.message });
+    }
+  });
+
+  clientWs.on('close', () => {
+    debugLog('Client disconnected');
+    activeManagers.delete(manager);
+    manager.disconnect();
+  });
 });
 
-// HTTP server
-const server = app.listen(PORT, () => {
-    debugLog(`🚀 Apsara Live Backend running on port ${PORT}`);
-    debugLog(`📧 Email service configured for: shubharthaksangharsha@gmail.com`);
+// ==================== HTTP API Endpoints ====================
+
+app.get('/health', async (req, res) => {
+  const activeManager = activeManagers.values().next().value;
+  res.json({
+    status: 'ok',
+    service: 'Apsara Live Backend',
+    omarchy: isOmarchy(),
+    hyprland: isHyprland(),
+    wayland: isWayland(),
+    live: {
+      configuredModel: serverLiveConfig.model,
+      activeModel: activeManager?.activeModel || null,
+      connected: Boolean(activeManager?.setupCompleted),
+      voice: serverLiveConfig.voice,
+    },
+  });
 });
 
-// Upgrade HTTP connection to WebSocket
-server.on('upgrade', (request, socket, head) => {
-    wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
+app.get('/api/live/config', (req, res) => {
+  res.json({
+    success: true,
+    config: {
+      ...serverLiveConfig,
+      capabilities: liveModelCapabilities(serverLiveConfig.model),
+    },
+    models: LIVE_MODELS,
+    voices: AVAILABLE_VOICES,
+    gemini4Models: GEMINI4_MODELS,
+  });
+});
+
+app.post('/api/live/config', (req, res) => {
+  try {
+    const patch = req.body || {};
+    const updated = saveServerLiveConfig(patch);
+    for (const mgr of activeManagers) {
+      mgr.updateConfig(updated);
+    }
+    res.json({
+      success: true,
+      config: {
+        ...updated,
+        capabilities: liveModelCapabilities(updated.model),
+      },
     });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
 });
 
-// Health check endpoint
-app.get('/health', (req, res) => {
-    res.json({ status: 'ok', service: 'Apsara Live Backend' });
+app.post('/api/auth/ephemeral-token', async (req, res) => {
+  try {
+    const { model, voice, expireMinutes } = req.body || {};
+    const tokenData = await createEphemeralToken({
+      model: model || serverLiveConfig.model,
+      voice: voice || serverLiveConfig.voice,
+      systemInstruction: SYSTEM_PROMPT,
+      tools: getToolDeclarations(),
+      expireMinutes: expireMinutes || 30,
+    });
+    res.json({ success: true, ...tokenData });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Gemini 4 Background Agents & Direct Query
+app.get('/api/agents', (req, res) => {
+  res.json({
+    success: true,
+    agents: listAgents(),
+    models: GEMINI4_MODELS,
+  });
+});
+
+app.post('/api/agents', async (req, res) => {
+  try {
+    const { model, prompt, thinkingLevel, systemInstruction, previousInteractionId, source } = req.body || {};
+    const task = await runBackgroundAgent({
+      model,
+      prompt,
+      thinkingLevel,
+      systemInstruction,
+      previousInteractionId,
+      source: source || 'api',
+    });
+    res.json({ success: true, agent: task });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/agents/:id', async (req, res) => {
+  try {
+    const task = await getAgentStatus(req.params.id, { refresh: req.query.refresh !== 'false' });
+    if (!task) return res.status(404).json({ success: false, error: 'Agent task not found' });
+    res.json({ success: true, agent: task });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/agents/:id/cancel', async (req, res) => {
+  try {
+    const task = await cancelAgent(req.params.id);
+    res.json({ success: true, agent: task });
+  } catch (error) {
+    res.status(404).json({ success: false, error: error.message });
+  }
+});
+
+app.delete('/api/agents/finished', (req, res) => {
+  res.json({ success: true, agents: clearFinishedAgents() });
+});
+
+app.post('/api/ask', async (req, res) => {
+  try {
+    const { model, prompt, thinkingLevel, systemInstruction, previousInteractionId } = req.body || {};
+    const result = await askGemini4({
+      model,
+      prompt,
+      thinkingLevel,
+      systemInstruction,
+      previousInteractionId,
+    });
+    res.json({ success: true, ...result });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Omarchy OS & Hyprland endpoints
+app.get('/api/omarchy/theme', async (req, res) => {
+  try {
+    const theme = await getOmarchyTheme();
+    res.json({ success: true, theme });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/omarchy/status', async (req, res) => {
+  try {
+    const status = await getOmarchySystemInfo();
+    res.json(status);
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
 });
 
 // Get all available tools with their status
 app.get('/api/tools', (req, res) => {
-    try {
-        const tools = getAllTools();
-        res.json({ success: true, tools });
-    } catch (error) {
-        console.error('❌ Error getting tools:', error);
-        res.status(500).json({ success: false, error: error.message });
-    }
+  try {
+    const tools = getAllTools();
+    res.json({ success: true, tools });
+  } catch (error) {
+    console.error('❌ Error getting tools:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
 });
 
 // Update enabled tools configuration
 app.post('/api/tools/update', (req, res) => {
-    try {
-        const { tools, order, asyncSettings, imageModel } = req.body;
-        
-        let updatedTools;
-        
-        // Update enabled/disabled state
-        if (tools && typeof tools === 'object') {
-            setEnabledTools(tools);
-        }
-        
-        // Update tool order
-        if (order && Array.isArray(order)) {
-            setToolOrder(order);
-        }
-        
-        // Update async settings
-        if (asyncSettings && typeof asyncSettings === 'object') {
-            setToolAsyncSettings(asyncSettings);
-        }
-        
-        // Update image generation model
-        if (imageModel && typeof imageModel === 'string') {
-            setImageGenerationModel(imageModel);
-            debugLog('🎨 Image generation model updated to:', imageModel);
-        }
-        
-        // Get updated tools list
-        updatedTools = getAllTools();
-        
-        // Regenerate system prompt with new configuration
-        SYSTEM_PROMPT = generateSystemPrompt();
-        
-        debugLog('✅ Tools configuration updated');
-        debugLog('🔄 System prompt regenerated');
-        
-        res.json({ 
-            success: true, 
-            tools: updatedTools,
-            message: 'Tools configuration updated successfully. Restart your session to apply changes.' 
-        });
-    } catch (error) {
-        console.error('❌ Error updating tools:', error);
-        res.status(500).json({ success: false, error: error.message });
+  try {
+    const { tools, enabled, order, asyncSettings, imageModel } = req.body || {};
+    const toolMap = tools || enabled;
+
+    if (toolMap && typeof toolMap === 'object') {
+      setEnabledTools(toolMap);
     }
+    if (order && Array.isArray(order)) {
+      setToolOrder(order);
+    }
+    if (asyncSettings && typeof asyncSettings === 'object') {
+      setToolAsyncSettings(asyncSettings);
+    }
+    if (imageModel && typeof imageModel === 'string') {
+      setImageGenerationModel(imageModel);
+    }
+
+    const updatedTools = getAllTools();
+    SYSTEM_PROMPT = generateSystemPrompt();
+    for (const mgr of activeManagers) {
+      mgr.systemInstruction = SYSTEM_PROMPT;
+    }
+
+    res.json({
+      success: true,
+      tools: updatedTools,
+      message: 'Tools configuration updated successfully. Reconnect session to apply declarations.',
+    });
+  } catch (error) {
+    console.error('❌ Error updating tools:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
 });
 
 // Test email endpoint (for debugging)
 app.post('/test-email', async (req, res) => {
-    const { message } = req.body;
-    const { sendEmailToShubharthak } = require('./tools');
-    const result = await sendEmailToShubharthak(message || 'Test message from Apsara Live');
-    res.json(result);
+  const { message } = req.body || {};
+  const { sendEmailToShubharthak } = require('./tools');
+  const result = await sendEmailToShubharthak(message || 'Test message from Apsara Live');
+  res.json(result);
 });
 
 // Email generated image endpoint
 app.post('/api/email-image', async (req, res) => {
-    try {
-        const { base64Image, filename, mimeType } = req.body;
-        
-        if (!base64Image || !filename) {
-            return res.status(400).json({ 
-                success: false, 
-                error: 'Missing required fields: base64Image, filename' 
-            });
-        }
-        
-        const { sendEmailToShubharthak } = require('./tools');
-        const result = await sendEmailToShubharthak(
-            '🎨 Apsara Generated Image\n\nHere is the AI-generated image you requested.',
-            'Apsara AI Assistant',
-            base64Image,
-            filename,
-            mimeType || 'image/png'
-        );
-        
-        res.json(result);
-    } catch (error) {
-        console.error('❌ Error emailing image:', error);
-        res.status(500).json({ success: false, error: error.message });
+  try {
+    const { base64Image, filename, mimeType } = req.body || {};
+    if (!base64Image || !filename) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing required fields: base64Image, filename',
+      });
     }
+
+    const { sendEmailToShubharthak } = require('./tools');
+    const result = await sendEmailToShubharthak(
+      '🎨 Apsara Generated Image\n\nHere is the AI-generated image you requested.',
+      'Apsara AI Assistant',
+      base64Image,
+      filename,
+      mimeType || 'image/png'
+    );
+    res.json(result);
+  } catch (error) {
+    console.error('❌ Error emailing image:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
 });
+
+// HTTP server
+const server = app.listen(PORT, () => {
+  debugLog(`🚀 Apsara Live Backend running on port ${PORT} (primary: ${serverLiveConfig.model})`);
+});
+
+// Upgrade HTTP connection to WebSocket
+server.on('upgrade', (request, socket, head) => {
+  wss.handleUpgrade(request, socket, head, (ws) => {
+    wss.emit('connection', ws, request);
+  });
+});
+
 

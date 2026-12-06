@@ -1,0 +1,823 @@
+/**
+ * Apsara Universal Widget — Gemini Live Session Manager
+ *
+ * Implements the full Gemini Live API stack on `@google/genai`:
+ *  - Primary model `gemini-4-live` with ordered automatic failover to
+ *    `gemini-3.8-live` and `gemini-3.1-flash-live-preview` (backup)
+ *  - Selectable `gemini-3.8-live-extended-thinking` with `thinkingLevel` & `interactionStatus`
+ *  - Context window compression (unlimited audio/video session length)
+ *  - 2-hour session resumption (`sessionResumption` handle tracking)
+ *  - Graceful `goAway` reconnect before connection termination
+ *  - Input + Output native audio transcription
+ *  - Configurable Automatic VAD, Hybrid VAD (`audioStreamEnd`), & Manual PTT (`activityStart`/`activityEnd`)
+ *  - Full-session `sendClientContent` & `sendRealtimeInput` (audio, video, text)
+ *  - NON_BLOCKING / BLOCKING function declarations with `INTERRUPT` / `WHEN_IDLE` / `SILENT` scheduling
+ *  - Ephemeral client token creation (`ai.authTokens.create`)
+ */
+
+const {
+  GoogleGenAI,
+  Modality,
+  Behavior,
+  StartSensitivity,
+  EndSensitivity,
+  FunctionResponseScheduling,
+} = require('@google/genai');
+const {
+  DEFAULT_LIVE_MODEL,
+  liveModelCapabilities,
+  getLiveFallbackChain,
+  resolveGeminiApiKey,
+} = require('./models');
+
+const START_SENSITIVITY_MAP = {
+  HIGH: StartSensitivity.START_SENSITIVITY_HIGH,
+  LOW: StartSensitivity.START_SENSITIVITY_LOW,
+};
+
+const END_SENSITIVITY_MAP = {
+  HIGH: EndSensitivity.END_SENSITIVITY_HIGH,
+  LOW: EndSensitivity.END_SENSITIVITY_LOW,
+};
+
+const SCHEDULING_MAP = {
+  INTERRUPT: FunctionResponseScheduling.INTERRUPT,
+  WHEN_IDLE: FunctionResponseScheduling.WHEN_IDLE,
+  SILENT: FunctionResponseScheduling.SILENT,
+};
+
+const DEFAULT_SYSTEM_INSTRUCTION = [
+  'You are Apsara, a witty, sharp, real-time desktop AI assistant.',
+  'Keep spoken replies natural, concise, and direct — usually 1 to 3 sentences unless the user asks for depth.',
+  'Always reply in the same language the user speaks to you unless requested otherwise.',
+  'When the user delegates heavy coding, deep architecture analysis, or deep web research, launch a Gemini 4 background agent (`delegate_gemini4_agent` or `run_deep_research`) so conversation continues smoothly.',
+  'When running on Omarchy Linux / Hyprland, use native Omarchy/Hyprland tools (`omarchy_system_info`, `hyprland_control`, `omarchy_control`, `omarchy_plugin_bridge`) and change_theme("omarchy") when helpful.',
+].join('\n\n');
+
+/**
+ * Normalize function tool declarations to match the target Live model family's constraints.
+ */
+function prepareToolsForModel(rawTools = [], caps) {
+  if (!Array.isArray(rawTools) || rawTools.length === 0) return [];
+
+  return rawTools.map((tool) => {
+    if (!tool || !Array.isArray(tool.functionDeclarations)) {
+      return tool;
+    }
+
+    const functionDeclarations = tool.functionDeclarations.map((fn) => {
+      const cloned = { ...fn };
+
+      // 3.1 legacy Live only supports synchronous execution without `behavior`
+      if (caps.syncOnly) {
+        delete cloned.behavior;
+        return cloned;
+      }
+
+      // 3.8 Extended Thinking requires NON_BLOCKING on all declarations
+      if (caps.asyncOnly) {
+        cloned.behavior = Behavior.NON_BLOCKING;
+        return cloned;
+      }
+
+      // 3.8 Live / 4 Live: preserve BLOCKING or NON_BLOCKING cleanly
+      if (cloned.behavior === 'NON_BLOCKING') {
+        cloned.behavior = Behavior.NON_BLOCKING;
+      } else if (cloned.behavior === 'BLOCKING') {
+        cloned.behavior = Behavior.BLOCKING;
+      }
+      return cloned;
+    });
+
+    return { ...tool, functionDeclarations };
+  });
+}
+
+function parseDurationMs(durationStr) {
+  if (typeof durationStr === 'number') return durationStr * 1000;
+  const s = String(durationStr || '').trim();
+  const match = s.match(/^(\d+(?:\.\d+)?)s$/i);
+  if (match) return Math.round(parseFloat(match[1]) * 1000);
+  return 20000;
+}
+
+/**
+ * Mint a short-lived ephemeral Gemini Live API token (`v1beta`).
+ */
+async function createEphemeralToken({
+  model = DEFAULT_LIVE_MODEL,
+  voice = 'Kore',
+  systemInstruction = DEFAULT_SYSTEM_INSTRUCTION,
+  tools = [],
+  expireMinutes = 30,
+  newSessionWindowSeconds = 60,
+} = {}) {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured');
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { apiVersion: 'v1beta' },
+  });
+
+  const caps = liveModelCapabilities(model);
+  const now = Date.now();
+  const expireTime = new Date(now + expireMinutes * 60 * 1000).toISOString();
+  const newSessionExpireTime = new Date(now + newSessionWindowSeconds * 1000).toISOString();
+
+  const effectiveModel = caps.is4Live ? 'gemini-3.8-live' : model;
+  const effectiveCaps = liveModelCapabilities(effectiveModel);
+
+  const token = await ai.authTokens.create({
+    config: {
+      uses: 1,
+      expireTime,
+      newSessionExpireTime,
+      liveConnectConstraints: {
+        model: effectiveModel,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          systemInstruction,
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } },
+          },
+          contextWindowCompression: { slidingWindow: {} },
+          sessionResumption: {},
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          tools: prepareToolsForModel(tools, effectiveCaps),
+        },
+      },
+    },
+  });
+
+  return {
+    token: token.name,
+    model: effectiveModel,
+    requestedModel: model,
+    expireTime,
+    newSessionExpireTime,
+  };
+}
+
+class LiveSessionManager {
+  /**
+   * @param {object} opts
+   * @param {(payload: object) => void} opts.emit Event emitter callback to client WebSocket
+   * @param {() => Array} opts.getTools Returns current Gemini function + Search tool array
+   * @param {(call: object) => Promise<{ result: any, scheduling?: string }>} opts.executeTool Tool runner
+   * @param {string} [opts.systemInstruction]
+   * @param {object} [opts.initialConfig]
+   */
+  constructor({ emit, getTools, executeTool, systemInstruction, initialConfig = {} }) {
+    this.emit = emit;
+    this.getTools = getTools;
+    this.executeTool = executeTool;
+    this.systemInstruction = systemInstruction || DEFAULT_SYSTEM_INSTRUCTION;
+
+    this.config = {
+      model: initialConfig.model || DEFAULT_LIVE_MODEL,
+      voice: initialConfig.voice || 'Aoede',
+      modality: initialConfig.modality || 'AUDIO',
+      thinkingLevel: initialConfig.thinkingLevel || 'medium',
+      includeThoughts: initialConfig.includeThoughts !== false,
+      vadMode: initialConfig.vadMode || 'auto', // 'auto' | 'manual'
+      startSensitivity: initialConfig.startSensitivity || 'HIGH',
+      endSensitivity: initialConfig.endSensitivity || 'LOW',
+      prefixPaddingMs: Number(initialConfig.prefixPaddingMs ?? 120),
+      silenceDurationMs: Number(initialConfig.silenceDurationMs ?? 450),
+      mediaResolution: initialConfig.mediaResolution || 'MEDIA_RESOLUTION_HIGH',
+      contextCompression: initialConfig.contextCompression !== false,
+      defaultScheduling: initialConfig.defaultScheduling || 'WHEN_IDLE',
+    };
+
+    this.session = null;
+    this.activeModel = null;
+    this.requestedModel = this.config.model;
+    this.activeCaps = liveModelCapabilities(this.config.model);
+    this.resumptionHandle = null;
+    this.connecting = false;
+    this.closingIntentionally = false;
+    this.setupCompleted = false;
+    this.cancelledCallIds = new Set();
+    this.declBehaviorMap = new Map(); // fnName -> 'BLOCKING' | 'NON_BLOCKING'
+    this.goAwayTimer = null;
+  }
+
+  getPublicConfig() {
+    return {
+      ...this.config,
+      activeModel: this.activeModel,
+      capabilities: this.activeCaps,
+      connected: Boolean(this.session && this.setupCompleted),
+      hasResumptionHandle: Boolean(this.resumptionHandle),
+    };
+  }
+
+  updateConfig(patch = {}) {
+    const allowed = [
+      'model',
+      'voice',
+      'modality',
+      'thinkingLevel',
+      'includeThoughts',
+      'vadMode',
+      'startSensitivity',
+      'endSensitivity',
+      'prefixPaddingMs',
+      'silenceDurationMs',
+      'mediaResolution',
+      'contextCompression',
+      'defaultScheduling',
+    ];
+    for (const key of allowed) {
+      if (patch[key] !== undefined) {
+        this.config[key] = patch[key];
+      }
+    }
+    this.requestedModel = this.config.model;
+    return this.getPublicConfig();
+  }
+
+  _buildConnectConfig(modelId, caps, { allowSearchGrounding = true } = {}) {
+    const rawTools = typeof this.getTools === 'function' ? this.getTools() : [];
+    const filteredTools = allowSearchGrounding
+      ? rawTools
+      : rawTools.filter((t) => !(t && t.googleSearch && !t.functionDeclarations));
+    const preparedTools = prepareToolsForModel(filteredTools, caps);
+
+    this.declBehaviorMap.clear();
+    for (const t of preparedTools) {
+      if (Array.isArray(t?.functionDeclarations)) {
+        for (const fn of t.functionDeclarations) {
+          this.declBehaviorMap.set(fn.name, fn.behavior || null);
+        }
+      }
+    }
+
+    const useTextOnly =
+      this.config.modality === 'TEXT' && (caps.is31FlashLive || caps.is25Live);
+
+    const cfg = {
+      responseModalities: [useTextOnly ? Modality.TEXT : Modality.AUDIO],
+      systemInstruction: this.systemInstruction,
+      sessionResumption: this.resumptionHandle
+        ? { handle: this.resumptionHandle }
+        : {},
+    };
+
+    if (!useTextOnly) {
+      cfg.speechConfig = {
+        voiceConfig: {
+          prebuiltVoiceConfig: { voiceName: this.config.voice || 'Aoede' },
+        },
+      };
+      cfg.inputAudioTranscription = {};
+      cfg.outputAudioTranscription = {};
+    }
+
+    if (this.config.contextCompression) {
+      cfg.contextWindowCompression = { slidingWindow: {} };
+    }
+
+    if (this.config.mediaResolution) {
+      cfg.mediaResolution = this.config.mediaResolution;
+    }
+
+    // VAD configuration
+    if (this.config.vadMode === 'manual') {
+      cfg.realtimeInputConfig = {
+        automaticActivityDetection: { disabled: true },
+      };
+    } else {
+      cfg.realtimeInputConfig = {
+        automaticActivityDetection: {
+          disabled: false,
+          startOfSpeechSensitivity:
+            START_SENSITIVITY_MAP[this.config.startSensitivity] ||
+            StartSensitivity.START_SENSITIVITY_HIGH,
+          endOfSpeechSensitivity:
+            END_SENSITIVITY_MAP[this.config.endSensitivity] ||
+            EndSensitivity.END_SENSITIVITY_LOW,
+          prefixPaddingMs: Math.max(20, Number(this.config.prefixPaddingMs) || 120),
+          silenceDurationMs: Math.max(100, Number(this.config.silenceDurationMs) || 450),
+        },
+      };
+    }
+
+    // Thinking config ONLY on models that accept thinkingLevel (omit on standard 3.8 Live)
+    if (caps.supportsThinkingConfig) {
+      let level = String(this.config.thinkingLevel || 'medium').toLowerCase();
+      if (!caps.thinkingMinimalAllowed && level === 'minimal') {
+        level = 'low';
+      }
+      if (!['minimal', 'low', 'medium', 'high'].includes(level)) {
+        level = 'medium';
+      }
+      cfg.thinkingConfig = {
+        thinkingLevel: level,
+        includeThoughts: Boolean(this.config.includeThoughts),
+      };
+    }
+
+    if (preparedTools.length > 0) {
+      cfg.tools = preparedTools;
+    }
+
+    return cfg;
+  }
+
+  /**
+   * Attempt to open a single Live API session for `modelId`. Resolves once `setupComplete`
+   * fires, or rejects on pre-setup failure so failover chain can try the next model.
+   */
+  async _attemptConnectSingle(ai, modelId, resumeHandleOverride = null, { allowSearchGrounding = true } = {}) {
+    const caps = liveModelCapabilities(modelId);
+    if (resumeHandleOverride) {
+      this.resumptionHandle = resumeHandleOverride;
+    }
+    const connectConfig = this._buildConnectConfig(modelId, caps, { allowSearchGrounding });
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timeoutId = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`Timeout waiting for setupComplete on ${modelId}`));
+        }
+      }, 15000);
+
+      ai.live
+        .connect({
+          model: modelId,
+          config: connectConfig,
+          callbacks: {
+            onopen: () => {
+              // Wait for setupComplete before marking failover complete
+            },
+            onmessage: (message) => {
+              if (!settled && message.setupComplete) {
+                settled = true;
+                clearTimeout(timeoutId);
+                this.setupCompleted = true;
+                this.activeModel = modelId;
+                this.activeCaps = caps;
+              }
+              this._handleServerMessage(message);
+              if (message.setupComplete) {
+                resolve();
+              }
+            },
+            onerror: (err) => {
+              const errMsg = err?.message || String(err || 'Gemini Live error');
+              if (!settled) {
+                settled = true;
+                clearTimeout(timeoutId);
+                reject(new Error(errMsg));
+                return;
+              }
+              this.emit({ type: 'error', message: errMsg });
+            },
+            onclose: (event) => {
+              const reason = event?.reason || 'Connection closed';
+              const code = event?.code;
+              if (!settled) {
+                settled = true;
+                clearTimeout(timeoutId);
+                reject(new Error(`Closed before setupComplete (${code}): ${reason}`));
+                return;
+              }
+              this._handleSocketClosed(code, reason);
+            },
+          },
+        })
+        .then((sessionObj) => {
+          this.session = sessionObj;
+          if (!settled) {
+            // Some endpoints deliver setupComplete slightly after promise resolves; timeout handles rejection
+          }
+        })
+        .catch((err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeoutId);
+            reject(err);
+          }
+        });
+    });
+  }
+
+  /**
+   * Connect to Gemini Live starting with requested model (`gemini-4-live` by default)
+   * and transparently failing over across the backup chain if unavailable.
+   */
+  async connect(overrideConfig = {}) {
+    if (this.connecting) return;
+    this.updateConfig(overrideConfig);
+
+    const apiKey = resolveGeminiApiKey();
+    if (!apiKey) {
+      throw new Error('GEMINI_API_KEY is not configured');
+    }
+
+    this.closingIntentionally = false;
+    this.setupCompleted = false;
+    this.connecting = true;
+    this._clearGoAwayTimer();
+
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { apiVersion: 'v1beta' },
+    });
+
+    const chain = getLiveFallbackChain(this.config.model);
+    let lastError = null;
+
+    try {
+      for (let i = 0; i < chain.length; i++) {
+        const candidateModel = chain[i];
+        try {
+          if (i > 0) {
+            this.emit({
+              type: 'status',
+              status: 'failover',
+              message: `Switching from ${chain[i - 1]} to ${candidateModel}...`,
+              requestedModel: this.config.model,
+              candidateModel,
+            });
+          }
+
+          await this._attemptConnectSingle(ai, candidateModel, null, { allowSearchGrounding: true });
+
+          this.emit({
+            type: 'live_ready',
+            model: this.activeModel,
+            requestedModel: this.config.model,
+            usedFallback: this.activeModel !== this.config.model,
+            capabilities: this.activeCaps,
+            config: this.getPublicConfig(),
+          });
+          return this.getPublicConfig();
+        } catch (err) {
+          const hasGoogleSearch = (typeof this.getTools === 'function' ? this.getTools() : []).some(
+            (t) => t && t.googleSearch
+          );
+          if (hasGoogleSearch && /quota|billing|1011/i.test(err.message || '')) {
+            try {
+              this.session?.close?.();
+            } catch {}
+            this.session = null;
+            this.setupCompleted = false;
+            try {
+              await this._attemptConnectSingle(ai, candidateModel, null, { allowSearchGrounding: false });
+              this.emit({
+                type: 'live_ready',
+                model: this.activeModel,
+                requestedModel: this.config.model,
+                usedFallback: this.activeModel !== this.config.model,
+                searchGroundingSkipped: true,
+                capabilities: this.activeCaps,
+                config: this.getPublicConfig(),
+              });
+              return this.getPublicConfig();
+            } catch (retryErr) {
+              lastError = retryErr;
+            }
+          } else {
+            lastError = err;
+          }
+          try {
+            this.session?.close?.();
+          } catch {
+            // ignore close cleanup
+          }
+          this.session = null;
+          this.setupCompleted = false;
+          console.warn(`[Live] ${candidateModel} unavailable (${lastError.message}); trying next fallback.`);
+        }
+      }
+
+      throw lastError || new Error('Failed to connect to any Gemini Live model');
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  async reconnectWithResumption() {
+    if (this.closingIntentionally || this.connecting) return;
+    const savedHandle = this.resumptionHandle;
+    const targetModel = this.activeModel || this.config.model;
+
+    try {
+      this.session?.close?.();
+    } catch {
+      // ignore
+    }
+    this.session = null;
+    this.setupCompleted = false;
+
+    const apiKey = resolveGeminiApiKey();
+    if (!apiKey) return;
+
+    this.connecting = true;
+    const ai = new GoogleGenAI({ apiKey, httpOptions: { apiVersion: 'v1beta' } });
+
+    try {
+      await this._attemptConnectSingle(ai, targetModel, savedHandle);
+      this.emit({
+        type: 'session_resumed',
+        resumed: Boolean(savedHandle),
+        model: this.activeModel,
+      });
+    } catch (err) {
+      // Fallback to fresh chain connect if resume fails
+      this.resumptionHandle = null;
+      this.connecting = false;
+      await this.connect({});
+      return;
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  _handleSocketClosed(code, reason) {
+    this.session = null;
+    this.setupCompleted = false;
+    this._clearGoAwayTimer();
+
+    if (this.closingIntentionally) {
+      this.emit({ type: 'disconnected', reason: 'user_stopped' });
+      return;
+    }
+
+    // Unexpected close when we have a resumption handle: reconnect automatically once
+    if (this.resumptionHandle && code !== 1000) {
+      this.emit({
+        type: 'status',
+        status: 'reconnecting',
+        message: 'Reconnecting Live session cleanly...',
+      });
+      setTimeout(() => {
+        this.reconnectWithResumption().catch((err) => {
+          this.emit({ type: 'disconnected', reason: err.message || reason });
+        });
+      }, 400);
+      return;
+    }
+
+    this.emit({ type: 'disconnected', reason: reason || `closed (${code})` });
+  }
+
+  _handleServerMessage(message) {
+    if (message.setupComplete) {
+      this.emit({ type: 'ready' });
+    }
+
+    if (message.sessionResumptionUpdate) {
+      const update = message.sessionResumptionUpdate;
+      if (update.resumable && update.newHandle) {
+        this.resumptionHandle = update.newHandle;
+        this.emit({ type: 'session_resumed', resumable: true, saved: true });
+      }
+    }
+
+    if (message.goAway) {
+      const timeLeftStr = message.goAway.timeLeft || '20s';
+      const ms = parseDurationMs(timeLeftStr);
+      const reconnectDelay = Math.max(500, ms - 5000);
+      this.emit({ type: 'go_away', timeLeft: timeLeftStr, reconnectInMs: reconnectDelay });
+      this._clearGoAwayTimer();
+      this.goAwayTimer = setTimeout(() => {
+        this.reconnectWithResumption().catch((err) => {
+          this.emit({ type: 'error', message: `Reconnect failed: ${err.message}` });
+        });
+      }, reconnectDelay);
+    }
+
+    if (message.toolCallCancellation?.ids) {
+      for (const id of message.toolCallCancellation.ids) {
+        this.cancelledCallIds.add(id);
+      }
+      this.emit({ type: 'tool_cancelled', ids: message.toolCallCancellation.ids });
+    }
+
+    if (message.toolCall?.functionCalls) {
+      this._handleFunctionCalls(message.toolCall.functionCalls);
+    }
+
+    const sc = message.serverContent;
+    if (!sc) return;
+
+    if (sc.interactionStatus) {
+      this.emit({ type: 'interaction_status', status: sc.interactionStatus });
+    }
+
+    if (sc.inputTranscription?.text) {
+      this.emit({
+        type: 'transcript',
+        role: 'user',
+        text: sc.inputTranscription.text,
+      });
+    }
+
+    if (sc.outputTranscription?.text) {
+      this.emit({
+        type: 'transcript',
+        role: 'assistant',
+        text: sc.outputTranscription.text,
+      });
+    }
+
+    if (sc.interrupted) {
+      this.emit({ type: 'interrupted' });
+    }
+
+    if (sc.modelTurn?.parts) {
+      for (const part of sc.modelTurn.parts) {
+        if (part.thought && part.text) {
+          this.emit({ type: 'thought', text: part.text });
+        } else if (part.inlineData?.data && String(part.inlineData.mimeType || '').startsWith('audio/')) {
+          this.emit({ type: 'audio', data: part.inlineData.data, mimeType: part.inlineData.mimeType });
+        } else if (part.text) {
+          this.emit({ type: 'text', text: part.text });
+        }
+      }
+    }
+
+    if (sc.turnComplete) {
+      this.emit({ type: 'turn_complete' });
+    }
+  }
+
+  async _handleFunctionCalls(calls) {
+    for (const call of calls) {
+      const fnName = call.name;
+      const fnArgs = call.args || {};
+
+      if (this.cancelledCallIds.has(call.id)) {
+        this.cancelledCallIds.delete(call.id);
+        continue;
+      }
+
+      this.emit({
+        type: 'tool_call',
+        id: call.id,
+        name: fnName,
+        args: fnArgs,
+        status: 'executing',
+      });
+
+      let outcome;
+      try {
+        outcome = await this.executeTool(fnName, fnArgs, call);
+      } catch (err) {
+        outcome = { result: { error: err.message } };
+      }
+
+      if (this.cancelledCallIds.has(call.id)) {
+        this.cancelledCallIds.delete(call.id);
+        continue;
+      }
+
+      const rawResult = outcome && outcome.result !== undefined ? outcome.result : outcome;
+      const isNonBlocking = this.declBehaviorMap.get(fnName) === Behavior.NON_BLOCKING;
+
+      this.emit({
+        type: 'tool_result',
+        id: call.id,
+        name: fnName,
+        result: rawResult,
+      });
+
+      if (!this.session) continue;
+
+      const responsePayload =
+        rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult)
+          ? { ...rawResult }
+          : { value: rawResult };
+
+      if (this.activeCaps.supportsFunctionScheduling && isNonBlocking) {
+        const schedName = outcome?.scheduling || this.config.defaultScheduling || 'WHEN_IDLE';
+        responsePayload.scheduling = SCHEDULING_MAP[schedName] || FunctionResponseScheduling.WHEN_IDLE;
+      }
+
+      try {
+        this.session.sendToolResponse({
+          functionResponses: [
+            {
+              id: call.id,
+              name: fnName,
+              response: responsePayload,
+            },
+          ],
+        });
+      } catch (sendErr) {
+        this.emit({
+          type: 'error',
+          message: `Failed sending tool response for ${fnName}: ${sendErr.message}`,
+        });
+      }
+    }
+  }
+
+  _clearGoAwayTimer() {
+    if (this.goAwayTimer) {
+      clearTimeout(this.goAwayTimer);
+      this.goAwayTimer = null;
+    }
+  }
+
+  sendAudio(base64Pcm) {
+    if (!this.session) return false;
+    this.session.sendRealtimeInput({
+      audio: { data: base64Pcm, mimeType: 'audio/pcm;rate=16000' },
+    });
+    return true;
+  }
+
+  sendVideoFrame(base64Jpeg) {
+    if (!this.session) return false;
+    this.session.sendRealtimeInput({
+      video: { data: base64Jpeg, mimeType: 'image/jpeg' },
+    });
+    return true;
+  }
+
+  sendRealtimeText(text) {
+    if (!this.session || !text) return false;
+    this.session.sendRealtimeInput({ text: String(text) });
+    return true;
+  }
+
+  sendAudioStreamEnd() {
+    if (!this.session) return false;
+    this.session.sendRealtimeInput({ audioStreamEnd: true });
+    return true;
+  }
+
+  sendActivityStart() {
+    if (!this.session) return false;
+    this.session.sendRealtimeInput({ activityStart: {} });
+    return true;
+  }
+
+  sendActivityEnd() {
+    if (!this.session) return false;
+    this.session.sendRealtimeInput({ activityEnd: {} });
+    return true;
+  }
+
+  sendClientContent(text, { turnComplete = true, role = 'user' } = {}) {
+    if (!this.session || !text) return false;
+    this.session.sendClientContent({
+      turns: [{ role, parts: [{ text: String(text) }] }],
+      turnComplete: Boolean(turnComplete),
+    });
+    return true;
+  }
+
+  /**
+   * Inject a finished Gemini 4 background agent summary into the active Live voice session
+   * so Apsara can naturally report the completion to the user.
+   */
+  notifyAgentCompletion(agentTask) {
+    if (!this.session || !agentTask) return false;
+    const snippet = String(agentTask.outputText || agentTask.error || '').slice(0, 1200);
+    const notice = [
+      `[Background Agent Update]`,
+      `Task ID: ${agentTask.id}`,
+      `Agent: ${agentTask.modelLabel} (${agentTask.model})`,
+      `Status: ${agentTask.status}`,
+      `Prompt: ${agentTask.prompt}`,
+      snippet ? `Result summary:\n${snippet}` : '',
+      `Briefly let the user know this background task finished (or failed) and offer key highlights.`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    return this.sendClientContent(notice, { turnComplete: true, role: 'user' });
+  }
+
+  disconnect() {
+    this.closingIntentionally = true;
+    this._clearGoAwayTimer();
+    try {
+      this.session?.close?.();
+    } catch {
+      // ignore
+    }
+    this.session = null;
+    this.setupCompleted = false;
+    this.activeModel = null;
+    this.emit({ type: 'disconnected', reason: 'user_stopped' });
+  }
+}
+
+module.exports = {
+  LiveSessionManager,
+  createEphemeralToken,
+  prepareToolsForModel,
+  DEFAULT_SYSTEM_INSTRUCTION,
+};
