@@ -118,6 +118,7 @@ let wakewordConfig = {
   cooldown: 2.0,
   minRms: 0.004,
   autoStartVoice: true,
+  wakeGreeting: true,
 };
 
 function resolveSoundsDir() {
@@ -171,6 +172,7 @@ function saveWakewordConfig(patch = {}) {
   const next = { ...wakewordConfig };
   if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
   if (typeof patch.autoStartVoice === 'boolean') next.autoStartVoice = patch.autoStartVoice;
+  if (typeof patch.wakeGreeting === 'boolean') next.wakeGreeting = patch.wakeGreeting;
   if (typeof patch.sound === 'string' && patch.sound.trim()) {
     const cleanSound = path.basename(patch.sound.trim());
     const available = listWakewordSounds();

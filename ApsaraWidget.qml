@@ -45,6 +45,7 @@ Item {
   property bool proactiveAudio: true
   property bool proactiveVideo: true
   property bool wakewordEnabled: true
+  property bool wakewordGreeting: true
   property string wakewordSound: "play.wav"
   property real wakewordThreshold: 0.65
   property var wakewordSounds: [
@@ -98,7 +99,7 @@ Item {
           root.showDrawer = true
         }
         if (payload.voice) {
-          sendCtl({ cmd: "start_voice" })
+          sendCtl({ cmd: "start_voice", wakeGreeting: Boolean(payload.wakeGreeting) })
         } else if (payload.stopVoice) {
           sendCtl({ cmd: "stop_voice" })
         }
@@ -237,6 +238,7 @@ Item {
       if (msg.wakeword) {
         if (msg.wakeword.config) {
           if (msg.wakeword.config.enabled !== undefined) root.wakewordEnabled = Boolean(msg.wakeword.config.enabled)
+          if (msg.wakeword.config.wakeGreeting !== undefined) root.wakewordGreeting = Boolean(msg.wakeword.config.wakeGreeting)
           if (msg.wakeword.config.sound) root.wakewordSound = msg.wakeword.config.sound
           if (msg.wakeword.config.threshold !== undefined) root.wakewordThreshold = Number(msg.wakeword.config.threshold)
         }
@@ -312,6 +314,7 @@ Item {
     } else if (ev === "wakeword_config") {
       if (msg.config) {
         if (msg.config.enabled !== undefined) root.wakewordEnabled = Boolean(msg.config.enabled)
+        if (msg.config.wakeGreeting !== undefined) root.wakewordGreeting = Boolean(msg.config.wakeGreeting)
         if (msg.config.sound) root.wakewordSound = msg.config.sound
         if (msg.config.threshold !== undefined) root.wakewordThreshold = Number(msg.config.threshold)
       }
@@ -718,7 +721,32 @@ Item {
                   }
                 }
                 Rectangle {
-                  width: Commons.Style.space(92)
+                  Layout.fillWidth: true
+                  height: Commons.Style.space(28)
+                  radius: Math.max(4, root.panelRadius - 4)
+                  color: root.wakewordGreeting ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.06)
+                  border.width: 1
+                  border.color: root.wakewordGreeting ? Commons.Color.accent : root.surfaceBorder
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.wakewordGreeting ? "Greet: ON" : "Greet: OFF"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    color: root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      var nextVal = !root.wakewordGreeting
+                      root.wakewordGreeting = nextVal
+                      root.sendCtl({ cmd: "set_wakeword", config: { wakeGreeting: nextVal } })
+                    }
+                  }
+                }
+                Rectangle {
+                  width: Commons.Style.space(88)
                   height: Commons.Style.space(28)
                   radius: Math.max(4, root.panelRadius - 4)
                   color: Qt.rgba(1, 1, 1, 0.08)

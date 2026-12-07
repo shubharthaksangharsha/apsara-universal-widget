@@ -64,6 +64,7 @@ DEFAULT_CONFIG = {
     "cooldown": 2.0,
     "minRms": 0.004,
     "autoStartVoice": True,
+    "wakeGreeting": True,
 }
 
 _STOP_REQUESTED = False
@@ -156,6 +157,7 @@ def load_config() -> dict:
     except Exception:
         cfg["minRms"] = 0.004
     cfg["autoStartVoice"] = bool(cfg.get("autoStartVoice", True))
+    cfg["wakeGreeting"] = bool(cfg.get("wakeGreeting", True))
     return cfg
 
 
@@ -221,8 +223,11 @@ def is_voice_active(last_http_check: list[float], cached_http_state: list[bool])
     return cached_http_state[0]
 
 
-def trigger_widget_open(auto_start_voice: bool = True) -> None:
-    payload = json.dumps({"voice": bool(auto_start_voice)})
+def trigger_widget_open(auto_start_voice: bool = True, wake_greeting: bool = True) -> None:
+    payload = json.dumps({
+        "voice": bool(auto_start_voice),
+        "wakeGreeting": bool(wake_greeting and auto_start_voice),
+    })
     env = os.environ.copy()
     env.setdefault("OMARCHY_PATH", "/usr/share/omarchy")
     extra_bins = [
@@ -513,7 +518,7 @@ def run_daemon(cpu: bool = False) -> int:
                         lastTriggerScore=last_trigger_score,
                     )
                     stop_rec()
-                    trigger_widget_open(cfg["autoStartVoice"])
+                    trigger_widget_open(cfg["autoStartVoice"], cfg["wakeGreeting"])
                     continue
 
             now = time.monotonic()

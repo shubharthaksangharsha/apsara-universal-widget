@@ -75,6 +75,7 @@ const ApsaraWidget = () => {
     keyword: 'Apsara',
     sound: 'play.wav',
     threshold: 0.65,
+    wakeGreeting: true,
   });
   const [wakewordSounds, setWakewordSounds] = useState([
     { id: 'play.wav', label: 'Steam: play.wav' },
@@ -2643,6 +2644,14 @@ const ApsaraWidget = () => {
                         onClick={() => handleUpdateWakeword({ enabled: wakewordConfig.enabled === false })}
                       >
                         Wake Word: {wakewordConfig.enabled !== false ? 'ON' : 'OFF'}
+                      </button>
+                      <button
+                        type="button"
+                        className={`choice-chip ${wakewordConfig.wakeGreeting !== false ? 'active' : ''}`}
+                        onClick={() => handleUpdateWakeword({ wakeGreeting: wakewordConfig.wakeGreeting === false })}
+                        title='Speak a short acknowledgment ("Yes boss, what&apos;s up?") on wake'
+                      >
+                        Greet: {wakewordConfig.wakeGreeting !== false ? 'ON' : 'OFF'}
                       </button>
                       <button
                         type="button"

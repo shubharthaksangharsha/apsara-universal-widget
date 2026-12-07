@@ -229,6 +229,7 @@ class ApsaraDaemon:
         self.speaking_until = 0.0
         self.session_seq = 0
         self.bye_turn_done = threading.Event()
+        self.pending_wake_greeting = False
 
     def _set_voice_active_flag(self, active: bool) -> None:
         try:
@@ -455,7 +456,7 @@ class ApsaraDaemon:
                 self.last_spk_emit = now
                 emit({"event": "audio_level", "speaking": True, "level": lvl})
 
-    def start_voice(self) -> None:
+    def start_voice(self, wake_greeting: bool = False) -> None:
         if self.voice_active:
             return
         health = http_json("GET", "/health")
@@ -466,6 +467,7 @@ class ApsaraDaemon:
         self.voice_active = True
         self.session_seq += 1
         self.bye_turn_done.clear()
+        self.pending_wake_greeting = bool(wake_greeting)
         self._set_voice_active_flag(True)
         emit({"event": "voice_state", "connected": False, "connecting": True, "statusText": "Connecting..."})
 
@@ -487,6 +489,7 @@ class ApsaraDaemon:
         self.voice_active = False
         self.session_seq += 1
         self.screen_sharing = False
+        self.pending_wake_greeting = False
         self._set_voice_active_flag(False)
         if self.ws:
             self.ws.close()
@@ -536,6 +539,12 @@ class ApsaraDaemon:
                     if "proactiveVideo" in cfg:
                         self.proactive_video = bool(cfg.get("proactiveVideo"))
                     emit({"event": "live_ready", "model": msg.get("model"), "config": cfg})
+                    if self.pending_wake_greeting and self.ws and not self.ws.closed:
+                        self.pending_wake_greeting = False
+                        self.ws.send_json({
+                            "type": "text",
+                            "text": "[Wake-word activated: the user just called 'Apsara'. Immediately greet them in 2 to 5 casual spoken words like 'Yes boss, what's up?' — keep it crisp and warm.]",
+                        })
 
                 elif mtype == "live_config":
                     cfg = msg.get("config") or {}
@@ -722,7 +731,7 @@ class ApsaraDaemon:
     def handle_command(self, msg: dict) -> None:
         cmd = msg.get("cmd")
         if cmd == "start_voice":
-            self.start_voice()
+            self.start_voice(wake_greeting=bool(msg.get("wakeGreeting")))
         elif cmd == "stop_voice":
             self.stop_voice()
         elif cmd == "set_muted":
