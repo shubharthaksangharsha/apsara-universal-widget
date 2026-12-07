@@ -1739,7 +1739,7 @@ Item {
                   } else if (modelData.id === "drawer") {
                     root.showDrawer = !root.showDrawer
                   } else if (modelData.id === "close") {
-                    if (root.voiceConnected) root.sendCtl({ cmd: "stop_voice" })
+                    if (root.voiceConnected || root.voiceConnecting) root.sendCtl({ cmd: "stop_voice" })
                     root.dismiss()
                   }
                 }

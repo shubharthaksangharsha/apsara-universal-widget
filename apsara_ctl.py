@@ -504,18 +504,6 @@ class ApsaraDaemon:
         self.screen_sharing = False
         self.pending_wake_greeting = False
         self.interaction_in_progress = False
-        self._agent_sig: dict[str, tuple] = {}
-
-    @staticmethod
-    def _agent_signature(ag: dict | None) -> tuple:
-        if not isinstance(ag, dict):
-            return ()
-        return (
-            ag.get("status"),
-            len(ag.get("thoughtSummary") or ""),
-            len(ag.get("outputText") or ""),
-            ag.get("error") or "",
-        )
         self._set_voice_active_flag(False)
         if self.ws:
             self.ws.close()
