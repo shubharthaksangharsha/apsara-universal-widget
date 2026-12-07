@@ -99,9 +99,42 @@ RestartSec=3
 WantedBy=default.target
 EOF
 
+# 6b. Install systemd user service for local "Apsara" wake-word listener
+KWS_DIR="${APSARA_KWS_DIR:-$HOME/apsara-kws}"
+KWS_PY="${APSARA_KWS_PYTHON:-$KWS_DIR/.venv/bin/python}"
+if [[ ! -x "$KWS_PY" ]]; then
+  KWS_PY="$(command -v python3 || echo /usr/bin/python3)"
+fi
+chmod +x "$REPO_DIR/apsara_wakeword.py"
+
+cat >"$SYSTEMD_DIR/apsara-wakeword.service" <<EOF
+[Unit]
+Description=Apsara Local Wake-Word Detector ("Apsara")
+After=pipewire.service pipewire-pulse.service apsara-widget-backend.service
+Wants=apsara-widget-backend.service
+
+[Service]
+Type=simple
+WorkingDirectory=$REPO_DIR
+Environment=PATH=/usr/share/omarchy/bin:$BIN_DIR:/usr/local/bin:/usr/bin:/bin
+Environment=OMARCHY_PATH=/usr/share/omarchy
+Environment=APSARA_KWS_DIR=$KWS_DIR
+ExecStart=$KWS_PY $REPO_DIR/apsara_wakeword.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  systemctl --user enable --now apsara-widget-backend.service >/dev/null 2>&1 || true
+  systemctl --user enable apsara-widget-backend.service >/dev/null 2>&1 || true
+  systemctl --user restart apsara-widget-backend.service >/dev/null 2>&1 || systemctl --user start apsara-widget-backend.service >/dev/null 2>&1 || true
+  if [[ -f "$KWS_DIR/kws.py" ]]; then
+    systemctl --user enable apsara-wakeword.service >/dev/null 2>&1 || true
+    systemctl --user restart apsara-wakeword.service >/dev/null 2>&1 || systemctl --user start apsara-wakeword.service >/dev/null 2>&1 || true
+  fi
 fi
 
 # 7. Configure Hyprland keybinding & window rules (backing up files first)

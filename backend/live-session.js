@@ -183,10 +183,10 @@ class LiveSessionManager {
       thinkingLevel: initialConfig.thinkingLevel || 'medium',
       includeThoughts: initialConfig.includeThoughts !== false,
       vadMode: initialConfig.vadMode || 'auto', // 'auto' | 'manual'
-      startSensitivity: initialConfig.startSensitivity || 'HIGH',
-      endSensitivity: initialConfig.endSensitivity || 'LOW',
-      prefixPaddingMs: Number(initialConfig.prefixPaddingMs ?? 20),
-      silenceDurationMs: Number(initialConfig.silenceDurationMs ?? 320),
+      startSensitivity: initialConfig.startSensitivity || 'LOW',
+      endSensitivity: initialConfig.endSensitivity || 'HIGH',
+      prefixPaddingMs: Number(initialConfig.prefixPaddingMs ?? 100),
+      silenceDurationMs: Number(initialConfig.silenceDurationMs ?? 420),
       mediaResolution: initialConfig.mediaResolution || 'MEDIA_RESOLUTION_HIGH',
       contextCompression: initialConfig.contextCompression !== false,
       defaultScheduling: initialConfig.defaultScheduling || 'WHEN_IDLE',
@@ -854,7 +854,7 @@ class LiveSessionManager {
    * while user speech is already streaming to Gemini Live VAD.
    */
   clientInterrupt() {
-    this._suppressOldAudioUntil = Date.now() + 2500;
+    this._suppressOldAudioUntil = Date.now() + 550;
     this.outputTranscriptBuf = '';
     if (this.session && this.config.vadMode === 'manual') {
       try {

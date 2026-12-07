@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+export PATH="/usr/share/omarchy/bin:$HOME/.local/bin:$PATH"
+
 # Resolve repository / plugin root safely
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
@@ -87,8 +90,10 @@ shift || true
 case "$cmd" in
   toggle)
     ensure_backend >/dev/null 2>&1 || true
+    payload="${1:-}"
+    [[ -n "$payload" ]] || payload="{}"
     if command -v omarchy-shell >/dev/null 2>&1; then
-      exec omarchy-shell shell toggle apsara.widget "${1:-{}}"
+      exec omarchy-shell shell toggle apsara.widget "$payload"
     elif [[ -n "$REPO_DIR" ]]; then
       exec "$0" web
     else
@@ -99,8 +104,10 @@ case "$cmd" in
 
   open)
     ensure_backend >/dev/null 2>&1 || true
+    payload="${1:-}"
+    [[ -n "$payload" ]] || payload="{}"
     if command -v omarchy-shell >/dev/null 2>&1; then
-      exec omarchy-shell shell summon apsara.widget "${1:-{}}"
+      exec omarchy-shell shell summon apsara.widget "$payload"
     elif [[ -n "$REPO_DIR" ]]; then
       exec "$0" web
     else
@@ -152,6 +159,48 @@ case "$cmd" in
     fi
     ;;
 
+  wakeword-start)
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files apsara-wakeword.service >/dev/null 2>&1; then
+      systemctl --user start apsara-wakeword.service
+      echo "Apsara wake-word service started"
+    else
+      KWS_PY="${APSARA_KWS_PYTHON:-$HOME/apsara-kws/.venv/bin/python}"
+      [[ -x "$KWS_PY" ]] || KWS_PY="$(command -v python3 || echo /usr/bin/python3)"
+      nohup "$KWS_PY" "$REPO_DIR/apsara_wakeword.py" >/tmp/apsara-wakeword.log 2>&1 &
+      echo "Apsara wake-word started (PID $!)"
+    fi
+    ;;
+
+  wakeword-stop)
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet apsara-wakeword.service 2>/dev/null; then
+      systemctl --user stop apsara-wakeword.service
+    fi
+    pkill -f "apsara_wakeword.py" 2>/dev/null || true
+    echo "Apsara wake-word stopped"
+    ;;
+
+  wakeword-restart)
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files apsara-wakeword.service >/dev/null 2>&1; then
+      systemctl --user restart apsara-wakeword.service
+    else
+      "$0" wakeword-stop >/dev/null 2>&1 || true
+      exec "$0" wakeword-start
+    fi
+    echo "Apsara wake-word restarted"
+    ;;
+
+  wakeword-status)
+    "$0" api wakeword get
+    ;;
+
+  wakeword-logs)
+    if command -v journalctl >/dev/null 2>&1 && systemctl --user list-unit-files apsara-wakeword.service >/dev/null 2>&1; then
+      exec journalctl --user -u apsara-wakeword.service -f
+    else
+      exec tail -n 100 -f /tmp/apsara-wakeword.log
+    fi
+    ;;
+
   web)
     if [[ -z "$REPO_DIR" ]]; then
       echo "Apsara repository directory not found" >&2
@@ -177,11 +226,13 @@ Usage: apsara-widget [command]
 Commands:
   toggle (default)       Ensure backend & toggle native Omarchy overlay
   open | close           Open or close the Omarchy overlay
-  api <subcommand>       JSON CLI (tools, status, ask, agent, live, omarchy)
+  api <subcommand>       JSON CLI (tools, status, ask, agent, live, wakeword, omarchy)
   backend-start          Start Apsara Node backend (port 3000)
   backend-stop           Stop Apsara Node backend
   backend-status         Print backend JSON health
   backend-logs           Stream backend logs
+  wakeword-start|stop    Manage local "Apsara" wake-word listener
+  wakeword-status|logs   Inspect wake-word config, status, or journal
   web                    Launch backend + React web widget (run-all.sh)
   electron               Launch desktop Electron floating widget (Wayland Ozone)
 EOF

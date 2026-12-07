@@ -44,6 +44,13 @@ Item {
   property string thinkingLevel: "medium"
   property bool proactiveAudio: true
   property bool proactiveVideo: true
+  property bool wakewordEnabled: true
+  property string wakewordSound: "play.wav"
+  property real wakewordThreshold: 0.65
+  property var wakewordSounds: [
+    { id: "play.wav", label: "Steam: play.wav" },
+    { id: "chime_play.wav", label: "Chime: chime_play.wav" }
+  ]
 
   property var liveModels: [
     { id: "gemini-4-live", label: "Gemini 4 Live" },
@@ -90,6 +97,11 @@ Item {
           root.drawerTab = payload.tab
           root.showDrawer = true
         }
+        if (payload.voice) {
+          sendCtl({ cmd: "start_voice" })
+        } else if (payload.stopVoice) {
+          sendCtl({ cmd: "stop_voice" })
+        }
         if (payload.text) {
           sendCtl({ cmd: "send_text", text: payload.text })
         }
@@ -102,6 +114,7 @@ Item {
   function close() {
     root.opened = false
     root.showDrawer = false
+    root.showTextBar = false
   }
 
   function dismiss() {
@@ -221,6 +234,14 @@ Item {
       }
       if (msg.agents) root.agentsList = msg.agents
       if (msg.tools) root.toolsList = msg.tools
+      if (msg.wakeword) {
+        if (msg.wakeword.config) {
+          if (msg.wakeword.config.enabled !== undefined) root.wakewordEnabled = Boolean(msg.wakeword.config.enabled)
+          if (msg.wakeword.config.sound) root.wakewordSound = msg.wakeword.config.sound
+          if (msg.wakeword.config.threshold !== undefined) root.wakewordThreshold = Number(msg.wakeword.config.threshold)
+        }
+        if (msg.wakeword.sounds) root.wakewordSounds = msg.wakeword.sounds
+      }
     } else if (ev === "voice_state") {
       root.voiceConnected = Boolean(msg.connected)
       root.voiceConnecting = Boolean(msg.connecting)
@@ -288,6 +309,17 @@ Item {
       }
     } else if (ev === "tools_updated" && msg.tools) {
       root.toolsList = msg.tools
+    } else if (ev === "wakeword_config") {
+      if (msg.config) {
+        if (msg.config.enabled !== undefined) root.wakewordEnabled = Boolean(msg.config.enabled)
+        if (msg.config.sound) root.wakewordSound = msg.config.sound
+        if (msg.config.threshold !== undefined) root.wakewordThreshold = Number(msg.config.threshold)
+      }
+      if (msg.sounds) root.wakewordSounds = msg.sounds
+    } else if (ev === "close_widget") {
+      root.showTranscriptCard = false
+      root.transcriptExpanded = false
+      root.close()
     } else if (ev === "error") {
       root.pushTranscriptEvent("error", "ERR", String(msg.message || "Error"))
     }
@@ -378,7 +410,7 @@ Item {
         visible: root.showDrawer
         anchors.right: parent.right
         width: Commons.Style.space(410)
-        height: Commons.Style.space(340)
+        height: Commons.Style.space(390)
         radius: root.panelRadius
         color: root.surfaceBg
         border.width: 1
@@ -645,6 +677,151 @@ Item {
                           proactiveVideo: nextVal ? root.proactiveVideo : false
                         }
                       })
+                    }
+                  }
+                }
+              }
+
+              Text {
+                text: "WAKE WORD (\"APSARA\")"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+                color: Commons.Color.muted
+              }
+
+              RowLayout {
+                width: parent.width
+                spacing: Commons.Style.space(8)
+                Rectangle {
+                  Layout.fillWidth: true
+                  height: Commons.Style.space(28)
+                  radius: Math.max(4, root.panelRadius - 4)
+                  color: root.wakewordEnabled ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.wakewordEnabled ? "Wake Word: ON" : "Wake Word: OFF"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    color: root.wakewordEnabled ? Commons.Color.background : root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      var nextVal = !root.wakewordEnabled
+                      root.wakewordEnabled = nextVal
+                      root.sendCtl({ cmd: "set_wakeword", config: { enabled: nextVal } })
+                    }
+                  }
+                }
+                Rectangle {
+                  width: Commons.Style.space(92)
+                  height: Commons.Style.space(28)
+                  radius: Math.max(4, root.panelRadius - 4)
+                  color: Qt.rgba(1, 1, 1, 0.08)
+                  border.width: 1
+                  border.color: root.surfaceBorder
+                  Text {
+                    anchors.centerIn: parent
+                    text: "Preview 󰕾"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    color: root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.sendCtl({ cmd: "preview_wakeword_sound", sound: root.wakewordSound })
+                  }
+                }
+              }
+
+              Text {
+                text: "SENSITIVITY"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+                color: Commons.Color.muted
+              }
+
+              RowLayout {
+                width: parent.width
+                spacing: Commons.Style.space(6)
+                Repeater {
+                  model: [
+                    { label: "Sensitive (0.55)", value: 0.55 },
+                    { label: "Balanced (0.65)", value: 0.65 },
+                    { label: "Strict (0.75)", value: 0.75 }
+                  ]
+                  delegate: Rectangle {
+                    Layout.fillWidth: true
+                    height: Commons.Style.space(24)
+                    radius: Math.max(4, root.panelRadius - 5)
+                    readonly property bool selected: Math.abs(root.wakewordThreshold - modelData.value) < 0.04
+                    color: selected ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                    Text {
+                      anchors.centerIn: parent
+                      text: modelData.label
+                      textFormat: Text.PlainText
+                      font.family: Commons.Style.font.family
+                      font.pixelSize: Commons.Style.font.caption
+                      color: parent.selected ? Commons.Color.background : root.surfaceText
+                    }
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        root.wakewordThreshold = modelData.value
+                        root.sendCtl({ cmd: "set_wakeword", config: { threshold: modelData.value } })
+                      }
+                    }
+                  }
+                }
+              }
+
+              Text {
+                text: "WAKE TRIGGER SOUND"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+                color: Commons.Color.muted
+              }
+
+              Flow {
+                width: parent.width
+                spacing: Commons.Style.space(6)
+                Repeater {
+                  model: root.wakewordSounds
+                  delegate: Rectangle {
+                    width: sndLbl.implicitWidth + Commons.Style.space(14)
+                    height: Commons.Style.space(24)
+                    radius: Math.max(4, root.panelRadius - 5)
+                    color: root.wakewordSound === modelData.id ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                    border.width: root.wakewordSound === modelData.id ? 0 : 1
+                    border.color: Qt.rgba(1, 1, 1, 0.08)
+                    Text {
+                      id: sndLbl
+                      anchors.centerIn: parent
+                      text: modelData.label
+                      textFormat: Text.PlainText
+                      font.family: Commons.Style.font.family
+                      font.pixelSize: Commons.Style.font.caption
+                      color: root.wakewordSound === modelData.id ? Commons.Color.background : root.surfaceText
+                    }
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        root.wakewordSound = modelData.id
+                        root.sendCtl({ cmd: "set_wakeword", config: { sound: modelData.id } })
+                        root.sendCtl({ cmd: "preview_wakeword_sound", sound: modelData.id })
+                      }
                     }
                   }
                 }

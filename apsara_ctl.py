@@ -185,26 +185,17 @@ class SimpleWebSocket:
 
 # ==================== Audio & Wayland Vision Daemon ====================
 
-def pcm16_raw_rms(pcm_bytes: bytes) -> float:
+VOICE_ACTIVE_FLAG = "/tmp/apsara-voice-active"
+
+
+def pcm16_rms_level(pcm_bytes: bytes) -> float:
+    """Normalized visual RMS level (0..1) for the widget speaking/listening ring."""
     count = len(pcm_bytes) // 2
     if count == 0:
         return 0.0
     samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
-    total = sum(s * s for s in samples)
-    return math.sqrt(total / count) / 32768.0
-
-
-def pcm16_rms_level(pcm_bytes: bytes) -> float:
-    return round(min(1.0, pcm16_raw_rms(pcm_bytes) * 3.8), 3)
-
-
-def pcm16_apply_gain(pcm_bytes: bytes, gain: float) -> bytes:
-    if abs(gain - 1.0) < 0.05 or not pcm_bytes:
-        return pcm_bytes
-    count = len(pcm_bytes) // 2
-    samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
-    scaled = [max(-32767, min(32767, int(s * gain))) for s in samples]
-    return struct.pack(f"<{count}h", *scaled)
+    rms = math.sqrt(sum(s * s for s in samples) / count) / 32768.0
+    return round(min(1.0, rms * 3.8), 3)
 
 
 def emit(obj: dict) -> None:
@@ -231,22 +222,33 @@ class ApsaraDaemon:
         self.play_event = threading.Event()
         self.play_gen = 0
         self.is_playing_audio = False
-        self.direct_headphone_mode = False
         self.aec_module_id: str | None = None
         self.aec_source_name: str | None = None
         self.last_mic_emit = 0.0
         self.last_spk_emit = 0.0
         self.speaking_until = 0.0
-        self.suppress_audio_until = 0.0
+        self.session_seq = 0
+        self.bye_turn_done = threading.Event()
 
-    def _default_sink_is_headphone(self) -> bool:
+    def _set_voice_active_flag(self, active: bool) -> None:
         try:
-            sink = subprocess.check_output(
-                ["pactl", "get-default-sink"], text=True, stderr=subprocess.DEVNULL, timeout=1.0
-            ).strip().lower()
-            return any(k in sink for k in ("bluez", "headphone", "headset", "earbud", "airpod"))
+            if active:
+                tmp = VOICE_ACTIVE_FLAG + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump({"pid": os.getpid(), "startedAt": time.time()}, fh)
+                os.replace(tmp, VOICE_ACTIVE_FLAG)
+            elif os.path.exists(VOICE_ACTIVE_FLAG):
+                os.unlink(VOICE_ACTIVE_FLAG)
         except Exception:
-            return False
+            pass
+
+    def _default_pulse_node(self, kind: str) -> str:
+        try:
+            return subprocess.check_output(
+                ["pactl", f"get-default-{kind}"], text=True, stderr=subprocess.DEVNULL, timeout=1.0
+            ).strip()
+        except Exception:
+            return ""
 
     def _unload_stale_aec_modules(self) -> None:
         try:
@@ -269,29 +271,34 @@ class ApsaraDaemon:
         if not shutil.which("pactl"):
             return None
         self._unload_stale_aec_modules()
-        # On headphones/Bluetooth, speaker bleed does not enter the laptop mic;
-        # skipping WebRTC AEC avoids Bluetooth A2DP latency drift and voice gating.
-        if self._default_sink_is_headphone():
-            self.direct_headphone_mode = True
+        def_src = self._default_pulse_node("source")
+        def_sink = self._default_pulse_node("sink")
+        # Remote phone/browser virtual mic already applies hardware WebRTC AEC/NS on the sender device.
+        if def_src == "ngrok_remote_mic":
             self.aec_module_id = None
             self.aec_source_name = None
             return None
-        self.direct_headphone_mode = False
         if self.aec_source_name and self.aec_module_id:
             return self.aec_source_name
         try:
+            cmd = [
+                "pactl",
+                "load-module",
+                "module-echo-cancel",
+                "aec_method=webrtc",
+                "source_name=apsara_aec_mic",
+                "sink_name=apsara_aec_spk",
+                'aec_args="webrtc.gain_control=1 webrtc.noise_suppression=1 webrtc.high_pass_filter=1 webrtc.extended_filter=1 analog_gain_control=0 digital_gain_control=1"',
+            ]
+            if def_src and "apsara_aec" not in def_src and not def_src.endswith(".monitor"):
+                cmd.append(f"source_master={def_src}")
+            if def_sink and "apsara_aec" not in def_sink:
+                cmd.append(f"sink_master={def_sink}")
             mod_out = subprocess.check_output(
-                [
-                    "pactl",
-                    "load-module",
-                    "module-echo-cancel",
-                    "library.name=aec/libspa-aec-webrtc",
-                    "source_name=apsara_aec_mic",
-                    "sink_name=apsara_aec_spk",
-                ],
+                cmd,
                 text=True,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
+                timeout=2.5,
             ).strip()
             if mod_out.isdigit():
                 self.aec_module_id = mod_out
@@ -363,8 +370,6 @@ class ApsaraDaemon:
 
     def _write_playback_audio(self, pcm_bytes: bytes) -> None:
         if not self.voice_active or not pcm_bytes:
-            return
-        if time.monotonic() < self.suppress_audio_until:
             return
         # Slice incoming bursts into 30ms frames (1440 B @ 24kHz 16-bit mono) for <65ms barge-in cutoff
         frame_size = 1440
@@ -444,7 +449,7 @@ class ApsaraDaemon:
                 next_frame_ts = now
             next_frame_ts += frame_sec
             was_speaking = True
-            self.speaking_until = max(self.speaking_until, now + 0.22)
+            self.speaking_until = max(self.speaking_until, now + 0.25)
             lvl = pcm16_rms_level(frame)
             if now - self.last_spk_emit > 0.045:
                 self.last_spk_emit = now
@@ -459,13 +464,16 @@ class ApsaraDaemon:
             return
 
         self.voice_active = True
-        self.suppress_audio_until = 0.0
+        self.session_seq += 1
+        self.bye_turn_done.clear()
+        self._set_voice_active_flag(True)
         emit({"event": "voice_state", "connected": False, "connecting": True, "statusText": "Connecting..."})
 
         try:
             self.ws = SimpleWebSocket(BACKEND_HOST, BACKEND_PORT, "/")
         except Exception as exc:
             self.voice_active = False
+            self._set_voice_active_flag(False)
             emit({"event": "voice_state", "connected": False, "connecting": False, "statusText": "Backend Error"})
             emit({"event": "error", "message": f"WebSocket connect failed: {exc}"})
             return
@@ -477,7 +485,9 @@ class ApsaraDaemon:
 
     def stop_voice(self) -> None:
         self.voice_active = False
+        self.session_seq += 1
         self.screen_sharing = False
+        self._set_voice_active_flag(False)
         if self.ws:
             self.ws.close()
             self.ws = None
@@ -537,12 +547,11 @@ class ApsaraDaemon:
                     data = msg.get("data") or {}
                     sc = data.get("serverContent") or {}
                     if sc.get("interrupted"):
-                        self.suppress_audio_until = 0.0
                         self._stop_playback()
                         emit({"event": "interrupted"})
                         emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
                     if sc.get("turnComplete"):
-                        self.suppress_audio_until = 0.0
+                        self.bye_turn_done.set()
                         emit({"event": "turn_complete"})
                     b64 = data.get("data")
                     if b64:
@@ -553,13 +562,12 @@ class ApsaraDaemon:
                             pass
 
                 elif mtype == "interrupted":
-                    self.suppress_audio_until = 0.0
                     self._stop_playback()
                     emit({"event": "interrupted"})
                     emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
 
                 elif mtype == "turn_complete":
-                    self.suppress_audio_until = 0.0
+                    self.bye_turn_done.set()
                     emit({"event": "turn_complete"})
                     with self.play_lock:
                         draining = bool(self.play_queue)
@@ -567,8 +575,6 @@ class ApsaraDaemon:
                         emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
 
                 elif mtype == "transcript":
-                    if msg.get("role") == "user":
-                        self.suppress_audio_until = 0.0
                     emit({"event": "activity", "role": msg.get("role", "assistant"), "badge": "YOU" if msg.get("role") == "user" else "APSARA", "text": msg.get("text", "")})
 
                 elif mtype == "thought":
@@ -596,6 +602,27 @@ class ApsaraDaemon:
                 elif mtype == "trigger_stop_screen_share":
                     self.screen_sharing = False
                     emit({"event": "screen_share_state", "active": False})
+
+                elif mtype == "trigger_bye":
+                    farewell = (msg.get("data") or {}).get("farewell") or "Goodbye!"
+                    seq = self.session_seq
+                    self.bye_turn_done.clear()
+
+                    def _finish_bye() -> None:
+                        # Give Gemini a moment to finish speaking any short farewell aloud
+                        self.bye_turn_done.wait(timeout=2.6)
+                        deadline = time.monotonic() + 2.8
+                        while self.voice_active and self.session_seq == seq and time.monotonic() < deadline:
+                            with self.play_lock:
+                                draining = bool(self.play_queue)
+                            if not draining and time.monotonic() > self.speaking_until + 0.12:
+                                break
+                            time.sleep(0.05)
+                        if self.session_seq == seq:
+                            self.stop_voice()
+                        emit({"event": "close_widget", "farewell": farewell})
+
+                    threading.Thread(target=_finish_bye, daemon=True).start()
 
                 elif mtype == "error":
                     emit({"event": "error", "message": msg.get("error") or msg.get("message") or "Live error"})
@@ -629,63 +656,20 @@ class ApsaraDaemon:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
-            chunk_bytes = 1024  # 32ms @ 16kHz 16-bit mono for fast barge-in
-            speech_streak = 0
-            noise_floor = 0.0025
-            agc_gain = 2.6
-            low_echo_mode = self.direct_headphone_mode or bool(source_name)
+            chunk_bytes = 1024  # 32ms @ 16kHz 16-bit mono
             while self.voice_active and self.rec_proc and self.rec_proc.stdout:
                 data = self.rec_proc.stdout.read(chunk_bytes)
                 if not data:
                     break
                 if self.muted:
-                    speech_streak = 0
                     continue
-
-                raw_rms = pcm16_raw_rms(data)
-                now = time.monotonic()
-                is_speaking_now = (now < self.speaking_until) or self.is_playing_audio
-
-                if not is_speaking_now and raw_rms < max(0.025, noise_floor * 2.5):
-                    noise_floor = noise_floor * 0.94 + raw_rms * 0.06
-
-                # Smooth digital gain normalization so quiet -31 dB hardware mics transmit clear speech
-                base_gain = 2.8 if noise_floor < 0.005 else 1.5
-                if raw_rms > max(0.007, noise_floor * 2.4):
-                    desired_gain = min(5.0, max(1.0, 0.14 / max(raw_rms, 0.007)))
-                    agc_gain += (desired_gain - agc_gain) * 0.28
-                else:
-                    agc_gain += (base_gain - agc_gain) * 0.06
-                boosted = pcm16_apply_gain(data, agc_gain)
-                lvl = pcm16_rms_level(boosted)
-
-                # Adaptive local barge-in threshold
-                barge_rms = max(0.015, min(0.08, noise_floor * 4.0)) if low_echo_mode else max(0.11, noise_floor * 6.0)
-                req_streak = 2 if low_echo_mode else 3
-                if is_speaking_now and raw_rms >= barge_rms:
-                    speech_streak += 1
-                    if speech_streak >= req_streak:
-                        speech_streak = 0
-                        self.suppress_audio_until = now + 2.5
-                        self._stop_playback()
-                        emit({
-                            "event": "voice_state",
-                            "connected": True,
-                            "listening": True,
-                            "speaking": False,
-                            "statusText": "Listening...",
-                        })
-                        if self.ws and not self.ws.closed:
-                            self.ws.send_json({"type": "interrupt"})
-                else:
-                    speech_streak = 0
-
                 if self.ws and not self.ws.closed:
-                    b64 = base64.b64encode(boosted).decode("ascii")
+                    b64 = base64.b64encode(data).decode("ascii")
                     self.ws.send_json({"type": "audio", "data": b64})
+                now = time.monotonic()
                 if now > self.speaking_until and now - self.last_mic_emit > 0.06:
                     self.last_mic_emit = now
-                    emit({"event": "audio_level", "speaking": False, "level": lvl})
+                    emit({"event": "audio_level", "speaking": False, "level": pcm16_rms_level(data)})
         except Exception:
             pass
 
@@ -724,6 +708,7 @@ class ApsaraDaemon:
         live = http_json("GET", "/api/live/config")
         agents = http_json("GET", "/api/agents")
         tools = http_json("GET", "/api/tools")
+        wakeword = http_json("GET", "/api/wakeword")
         emit({
             "event": "snapshot",
             "backendOnline": health.get("status") == "ok",
@@ -731,6 +716,7 @@ class ApsaraDaemon:
             "live": live if live.get("success") else None,
             "agents": agents.get("agents", []) if agents.get("success") else [],
             "tools": tools.get("tools", []) if tools.get("success") else [],
+            "wakeword": wakeword if wakeword.get("success") else None,
         })
 
     def handle_command(self, msg: dict) -> None:
@@ -741,6 +727,8 @@ class ApsaraDaemon:
             self.stop_voice()
         elif cmd == "set_muted":
             self.muted = bool(msg.get("muted"))
+            if self.muted and self.ws and not self.ws.closed:
+                self.ws.send_json({"type": "audio_stream_end"})
             emit({"event": "muted_state", "muted": self.muted})
         elif cmd == "toggle_screen":
             self.screen_sharing = bool(msg.get("enabled", not self.screen_sharing))
@@ -799,6 +787,22 @@ class ApsaraDaemon:
             res = http_json("POST", "/api/tools/update", {"tools": msg.get("tools") or {}})
             if res.get("success"):
                 emit({"event": "tools_updated", "tools": res.get("tools", [])})
+        elif cmd == "set_wakeword":
+            patch = msg.get("config") or {}
+            res = http_json("POST", "/api/wakeword", patch)
+            if res.get("success"):
+                emit({
+                    "event": "wakeword_config",
+                    "config": res.get("config"),
+                    "sounds": res.get("sounds"),
+                    "status": res.get("status"),
+                })
+        elif cmd == "preview_wakeword_sound":
+            sound = msg.get("sound")
+            threading.Thread(
+                target=lambda: http_json("POST", "/api/wakeword/preview", {"sound": sound} if sound else {}),
+                daemon=True,
+            ).start()
         elif cmd == "refresh_state":
             threading.Thread(target=self.refresh_snapshot, daemon=True).start()
 
@@ -903,6 +907,23 @@ def run_api_cli(args: list[str]) -> int:
         if act == "set" and len(rest) > 1:
             patch = json.loads(rest[1])
             res = http_json("POST", "/api/live/config", patch)
+            print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
+            return 0 if res.get("success") else 1
+
+    if sub == "wakeword":
+        act = rest[0] if rest else "get"
+        if act == "get":
+            res = http_json("GET", "/api/wakeword")
+            print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
+            return 0 if res.get("success") else 1
+        if act == "set" and len(rest) > 1:
+            patch = json.loads(rest[1])
+            res = http_json("POST", "/api/wakeword", patch)
+            print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
+            return 0 if res.get("success") else 1
+        if act == "preview":
+            sound = rest[1] if len(rest) > 1 else None
+            res = http_json("POST", "/api/wakeword/preview", {"sound": sound} if sound else {})
             print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
             return 0 if res.get("success") else 1
 

@@ -70,6 +70,16 @@ const ApsaraWidget = () => {
   });
   const [liveModels, setLiveModels] = useState([]);
   const [availableVoices, setAvailableVoices] = useState(['Aoede', 'Kore', 'Puck', 'Charon', 'Fenrir', 'Leda', 'Orus', 'Zephyr']);
+  const [wakewordConfig, setWakewordConfig] = useState({
+    enabled: true,
+    keyword: 'Apsara',
+    sound: 'play.wav',
+    threshold: 0.65,
+  });
+  const [wakewordSounds, setWakewordSounds] = useState([
+    { id: 'play.wav', label: 'Steam: play.wav' },
+    { id: 'chime_play.wav', label: 'Chime: chime_play.wav' },
+  ]);
   const [gemini4Models, setGemini4Models] = useState([]);
   const [agentsList, setAgentsList] = useState([]);
   const [showLiveAgentsPanel, setShowLiveAgentsPanel] = useState(false);
@@ -106,7 +116,6 @@ const ApsaraWidget = () => {
   const playEpochRef = useRef(0);
   const processingAudioRef = useRef(false);
   const suppressAudioUntilRef = useRef(0);
-  const micBargeStreakRef = useRef(0);
   const liveConfigRef = useRef(liveConfig);
   const lastLevelEmitRef = useRef(0);
   const activityHideTimerRef = useRef(null);
@@ -314,11 +323,12 @@ const ApsaraWidget = () => {
           }
         }
 
-        const [toolsRes, liveRes, agentsRes, omarchyRes] = await Promise.allSettled([
+        const [toolsRes, liveRes, agentsRes, omarchyRes, wakewordRes] = await Promise.allSettled([
           fetch(`${BACKEND_HTTP_URL}/api/tools`),
           fetch(`${BACKEND_HTTP_URL}/api/live/config`),
           fetch(`${BACKEND_HTTP_URL}/api/agents`),
           fetch(`${BACKEND_HTTP_URL}/api/omarchy/theme`),
+          fetch(`${BACKEND_HTTP_URL}/api/wakeword`),
         ]);
 
         if (toolsRes.status === 'fulfilled' && toolsRes.value.ok) {
@@ -350,6 +360,14 @@ const ApsaraWidget = () => {
             if (!localStorage.getItem('apsara-theme') && !data.theme.available) {
               setCurrentTheme('dark');
             }
+          }
+        }
+
+        if (wakewordRes.status === 'fulfilled' && wakewordRes.value.ok) {
+          const data = await wakewordRes.value.json();
+          if (data.success) {
+            if (data.config) setWakewordConfig((prev) => ({ ...prev, ...data.config }));
+            if (Array.isArray(data.sounds) && data.sounds.length > 0) setWakewordSounds(data.sounds);
           }
         }
       } catch (error) {
@@ -575,6 +593,11 @@ const ApsaraWidget = () => {
         if (message.theme) setOmarchyTheme(message.theme);
         break;
 
+      case 'wakeword_config':
+        if (message.config) setWakewordConfig((prev) => ({ ...prev, ...message.config }));
+        if (Array.isArray(message.sounds) && message.sounds.length > 0) setWakewordSounds(message.sounds);
+        break;
+
       case 'agents_list':
         if (Array.isArray(message.agents)) setAgentsList(message.agents);
         break;
@@ -716,6 +739,33 @@ const ApsaraWidget = () => {
         }
         break;
 
+      case 'trigger_bye':
+        debugLog('👋 Voice command: Bye, disconnecting and closing widget');
+        setTimeout(() => {
+          stopMicrophone();
+          stopAudioPlayback();
+          if (wsRef.current) wsRef.current.close();
+          if (playbackContextRef.current && playbackContextRef.current.state !== 'closed') {
+            playbackContextRef.current.close();
+            playbackContextRef.current = null;
+          }
+          setStatusText('Talk to Apsara');
+          setIsConnected(false);
+          setIsMicMuted(false);
+          setIsPlaying(false);
+          isPlayingRef.current = false;
+          isMutedRef.current = false;
+          if (typeof window !== 'undefined' && window.require) {
+            try {
+              const { ipcRenderer } = window.require('electron');
+              ipcRenderer.send('close-window', { forceQuit: true });
+            } catch {
+              // Web session stays idle cleanly
+            }
+          }
+        }, 1600);
+        break;
+
       case 'error':
         console.error('Backend error:', message.error);
         setStatusText('Error: ' + message.error);
@@ -766,7 +816,8 @@ const ApsaraWidget = () => {
           channelCount: 1,
           sampleRate: 16000,
           echoCancellation: true,
-          noiseSuppression: true
+          noiseSuppression: true,
+          autoGainControl: true
         }
       });
       debugLog('✅ Microphone access granted:', stream.getTracks()[0].label);
@@ -780,72 +831,29 @@ const ApsaraWidget = () => {
       analyserRef.current = analyser;
       microphone.connect(analyser);
 
-      // Set up processor (1024 samples = 64ms @ 16kHz for snappy streaming & barge-in)
+      // Set up processor (1024 samples = 64ms @ 16kHz; WebRTC APM handles AEC/NS/AGC natively)
       const processor = audioContext.createScriptProcessor(1024, 1, 1);
       processorRef.current = processor;
+      const silentGain = audioContext.createGain();
+      silentGain.gain.value = 0;
       microphone.connect(processor);
-      processor.connect(audioContext.destination);
+      processor.connect(silentGain);
+      silentGain.connect(audioContext.destination);
 
       // IMPORTANT: Keep reference to avoid garbage collection
       let isCapturing = true;
-      let noiseFloor = 0.003;
-      let agcGain = 2.0;
 
       processor.onaudioprocess = (e) => {
         if (!isCapturing) return;
 
         // Check mute status FIRST before anything else
-        const muted = isMutedRef.current;
-        if (muted) {
-          micBargeStreakRef.current = 0;
-          return;
-        }
+        if (isMutedRef.current) return;
 
         const ws = wsRef.current;
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
         const inputData = e.inputBuffer.getChannelData(0);
-        let sumSq = 0;
-        for (let i = 0; i < inputData.length; i++) {
-          sumSq += inputData[i] * inputData[i];
-        }
-        const rms = Math.sqrt(sumSq / inputData.length);
-        if (!isPlayingRef.current && rms < Math.max(0.025, noiseFloor * 2.5)) {
-          noiseFloor = noiseFloor * 0.94 + rms * 0.06;
-        }
-
-        const bargeThresh = Math.max(0.016, noiseFloor * 3.8);
-        if (isPlayingRef.current && rms >= bargeThresh) {
-          micBargeStreakRef.current += 1;
-          if (micBargeStreakRef.current >= 2) {
-            micBargeStreakRef.current = 0;
-            suppressAudioUntilRef.current = performance.now() + 2500;
-            stopAudioPlayback();
-            setStatusText('Listening...');
-            try {
-              ws.send(JSON.stringify({ type: 'interrupt' }));
-            } catch (err) {
-              // Ignore
-            }
-          }
-        } else {
-          micBargeStreakRef.current = 0;
-        }
-
-        // Smooth digital gain normalization so quiet laptop mics transmit clean speech
-        const baseGain = noiseFloor < 0.005 ? 2.6 : 1.3;
-        if (rms > Math.max(0.007, noiseFloor * 2.4)) {
-          const desired = Math.min(4.5, Math.max(1.0, 0.14 / Math.max(rms, 0.007)));
-          agcGain += (desired - agcGain) * 0.25;
-        } else {
-          agcGain += (baseGain - agcGain) * 0.06;
-        }
-        const gained = new Float32Array(inputData.length);
-        for (let i = 0; i < inputData.length; i++) {
-          gained[i] = Math.max(-1, Math.min(1, inputData[i] * agcGain));
-        }
-
-        const pcmData = convertToPCM16(gained);
+        const pcmData = convertToPCM16(inputData);
         const base64Audio = btoa(String.fromCharCode(...new Uint8Array(pcmData)));
 
         try {
@@ -1985,6 +1993,36 @@ const ApsaraWidget = () => {
     }
   };
 
+  const handleUpdateWakeword = async (patch) => {
+    setWakewordConfig((prev) => ({ ...prev, ...patch }));
+    try {
+      const res = await fetch(`${BACKEND_HTTP_URL}/api/wakeword`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json();
+      if (data.success && data.config) {
+        setWakewordConfig((prev) => ({ ...prev, ...data.config }));
+        if (Array.isArray(data.sounds) && data.sounds.length > 0) setWakewordSounds(data.sounds);
+      }
+    } catch (err) {
+      debugLog('Wakeword config save failed:', err);
+    }
+  };
+
+  const handlePreviewWakeSound = async (sound) => {
+    try {
+      await fetch(`${BACKEND_HTTP_URL}/api/wakeword/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sound: sound || wakewordConfig.sound }),
+      });
+    } catch (err) {
+      debugLog('Wakeword preview failed:', err);
+    }
+  };
+
   const handleLaunchAgent = async (e) => {
     e?.preventDefault();
     const prompt = agentPrompt.trim();
@@ -2593,6 +2631,61 @@ const ApsaraWidget = () => {
                       >
                         Proactive Audio: {liveConfig.proactiveAudio !== false ? 'ON' : 'OFF'}
                       </button>
+                    </div>
+                  </div>
+
+                  <div className="setting-group">
+                    <label className="setting-label">Wake Word (&ldquo;Apsara&rdquo;)</label>
+                    <div className="chip-grid">
+                      <button
+                        type="button"
+                        className={`choice-chip ${wakewordConfig.enabled !== false ? 'active' : ''}`}
+                        onClick={() => handleUpdateWakeword({ enabled: wakewordConfig.enabled === false })}
+                      >
+                        Wake Word: {wakewordConfig.enabled !== false ? 'ON' : 'OFF'}
+                      </button>
+                      <button
+                        type="button"
+                        className="choice-chip"
+                        onClick={() => handlePreviewWakeSound(wakewordConfig.sound)}
+                        title="Play selected wake-word trigger sound"
+                      >
+                        Preview Sound
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="setting-row">
+                    <div className="setting-group">
+                      <label className="setting-label">Wake Trigger Sound</label>
+                      <select
+                        className="setting-select"
+                        value={wakewordConfig.sound || 'play.wav'}
+                        onChange={(e) => {
+                          const sound = e.target.value;
+                          handleUpdateWakeword({ sound });
+                          handlePreviewWakeSound(sound);
+                        }}
+                      >
+                        {wakewordSounds.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="setting-group">
+                      <label className="setting-label">Sensitivity</label>
+                      <select
+                        className="setting-select"
+                        value={String(wakewordConfig.threshold ?? 0.65)}
+                        onChange={(e) => handleUpdateWakeword({ threshold: Number(e.target.value) })}
+                      >
+                        <option value="0.55">Sensitive (0.55)</option>
+                        <option value="0.65">Balanced (0.65)</option>
+                        <option value="0.75">Strict (0.75)</option>
+                      </select>
                     </div>
                   </div>
                 </div>

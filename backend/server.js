@@ -8,6 +8,7 @@ const cors = require('cors');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawn, execFileSync } = require('child_process');
 require('dotenv').config();
 
 const {
@@ -65,10 +66,10 @@ let serverLiveConfig = {
   thinkingLevel: 'medium',
   includeThoughts: true,
   vadMode: 'auto',
-  startSensitivity: 'HIGH',
-  endSensitivity: 'LOW',
-  prefixPaddingMs: 20,
-  silenceDurationMs: 320,
+  startSensitivity: 'LOW',
+  endSensitivity: 'HIGH',
+  prefixPaddingMs: 100,
+  silenceDurationMs: 420,
   mediaResolution: 'MEDIA_RESOLUTION_HIGH',
   contextCompression: true,
   defaultScheduling: 'WHEN_IDLE',
@@ -102,6 +103,153 @@ function saveServerLiveConfig(patch = {}) {
 }
 
 loadServerLiveConfig();
+
+// Persisted wake-word settings & sound pack (shared with apsara_wakeword.py)
+const WAKEWORD_CONFIG_PATH = path.join(os.homedir(), '.config', 'apsara-widget', 'wakeword-config.json');
+const WAKEWORD_STATUS_PATH = '/tmp/apsara-wakeword-status.json';
+const VOICE_WS_ACTIVE_PATH = '/tmp/apsara-voice-ws-active';
+
+let wakewordConfig = {
+  enabled: true,
+  keyword: 'Apsara',
+  sound: 'play.wav',
+  threshold: 0.65,
+  patience: 2,
+  cooldown: 2.0,
+  minRms: 0.004,
+  autoStartVoice: true,
+};
+
+function resolveSoundsDir() {
+  const candidates = [
+    path.join(__dirname, '..', 'assets', 'sounds'),
+    path.join(os.homedir(), 'apsara-kws', 'assets', 'sounds'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return candidates[0];
+}
+
+function formatWakeSoundLabel(filename) {
+  if (filename === 'chime_play.wav') return 'Chime: chime_play.wav';
+  return `Steam: ${filename}`;
+}
+
+function listWakewordSounds() {
+  const dir = resolveSoundsDir();
+  if (!fs.existsSync(dir)) return [];
+  const files = fs
+    .readdirSync(dir)
+    .filter((f) => f.toLowerCase().endsWith('.wav'))
+    .sort((a, b) => {
+      if (a === 'play.wav') return -1;
+      if (b === 'play.wav') return 1;
+      return a.localeCompare(b);
+    });
+  return files.map((filename) => ({
+    id: filename,
+    label: formatWakeSoundLabel(filename),
+    path: path.join(dir, filename),
+  }));
+}
+
+function loadWakewordConfig() {
+  try {
+    if (!fs.existsSync(WAKEWORD_CONFIG_PATH)) return;
+    const saved = JSON.parse(fs.readFileSync(WAKEWORD_CONFIG_PATH, 'utf8'));
+    if (saved && typeof saved === 'object') {
+      wakewordConfig = { ...wakewordConfig, ...saved };
+      wakewordConfig.sound = path.basename(String(wakewordConfig.sound || 'play.wav'));
+    }
+  } catch {
+    // Ignore malformed config
+  }
+}
+
+function saveWakewordConfig(patch = {}) {
+  const next = { ...wakewordConfig };
+  if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
+  if (typeof patch.autoStartVoice === 'boolean') next.autoStartVoice = patch.autoStartVoice;
+  if (typeof patch.sound === 'string' && patch.sound.trim()) {
+    const cleanSound = path.basename(patch.sound.trim());
+    const available = listWakewordSounds();
+    if (available.length === 0 || available.some((s) => s.id === cleanSound)) {
+      next.sound = cleanSound;
+    }
+  }
+  if (patch.threshold !== undefined && !Number.isNaN(Number(patch.threshold))) {
+    next.threshold = Math.max(0.35, Math.min(0.95, Number(patch.threshold)));
+  }
+  if (patch.cooldown !== undefined && !Number.isNaN(Number(patch.cooldown))) {
+    next.cooldown = Math.max(0.5, Math.min(10.0, Number(patch.cooldown)));
+  }
+  if (patch.patience !== undefined && !Number.isNaN(Number(patch.patience))) {
+    next.patience = Math.max(1, Math.min(6, Math.round(Number(patch.patience))));
+  }
+  wakewordConfig = next;
+  try {
+    fs.mkdirSync(path.dirname(WAKEWORD_CONFIG_PATH), { recursive: true });
+    fs.writeFileSync(WAKEWORD_CONFIG_PATH, JSON.stringify(wakewordConfig, null, 2), 'utf8');
+  } catch {
+    // Best-effort persistence
+  }
+  return { ...wakewordConfig };
+}
+
+function readWakewordStatus() {
+  try {
+    if (!fs.existsSync(WAKEWORD_STATUS_PATH)) return { running: false };
+    const status = JSON.parse(fs.readFileSync(WAKEWORD_STATUS_PATH, 'utf8'));
+    if (status && typeof status.pid === 'number' && !fs.existsSync(`/proc/${status.pid}`)) {
+      return { running: false };
+    }
+    return status;
+  } catch {
+    return { running: false };
+  }
+}
+
+function playWakewordSound(soundId) {
+  const clean = path.basename(String(soundId || wakewordConfig.sound || 'play.wav'));
+  const sounds = listWakewordSounds();
+  const match = sounds.find((s) => s.id === clean) || sounds[0];
+  if (!match || !fs.existsSync(match.path)) {
+    return { success: false, error: `Sound file not found: ${clean}` };
+  }
+  for (const player of ['pw-play', 'paplay', 'aplay']) {
+    try {
+      execFileSync('which', [player], { stdio: 'ignore' });
+      const child = spawn(player, [match.path], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      return { success: true, sound: match.id, label: match.label };
+    } catch {
+      // Try next player
+    }
+  }
+  return { success: false, error: 'No PipeWire/ALSA audio player found (pw-play, paplay, aplay)' };
+}
+
+function syncVoiceWsActiveFlag(sessionsCount) {
+  try {
+    if (sessionsCount > 0) {
+      fs.writeFileSync(
+        VOICE_WS_ACTIVE_PATH,
+        JSON.stringify({ pid: process.pid, sessions: sessionsCount, updatedAt: Date.now() }),
+        'utf8'
+      );
+    } else if (fs.existsSync(VOICE_WS_ACTIVE_PATH)) {
+      fs.unlinkSync(VOICE_WS_ACTIVE_PATH);
+    }
+  } catch {
+    // Ignore flag errors
+  }
+}
+
+loadWakewordConfig();
 
 const debugFramesDir = path.join(__dirname, 'debug_frames');
 if (SAVE_DEBUG_FRAMES && !fs.existsSync(debugFramesDir)) {
@@ -230,6 +378,7 @@ function generateSystemPrompt() {
   if (enabledTools.computer_use) toolUsageLines.push('- computer_use: Mouse & keyboard control using screen coordinates');
   if (enabledTools.share_screen) toolUsageLines.push('- share_screen / share_camera: Start or stop live screen or camera video stream (`action: "start"` or `action: "stop"` — always call with `"stop"` when user asks to stop sharing)');
   if (enabledTools.change_theme) toolUsageLines.push('- change_theme: Change widget theme (omarchy, light, dark, nightly, dracula, monokai, nord, solarized-light, solarized-dark)');
+  if (enabledTools.bye) toolUsageLines.push('- bye: Disconnect Apsara Live voice and hide/close the widget cleanly when the user says bye, goodbye, see you later, or asks to close/turn off Apsara');
   if (enabledTools.googleSearch) toolUsageLines.push('- Google Search: Automatic real-time web grounding');
 
   const toolUsageSection = toolUsageLines.length > 0 ? `\n**Available Tools:**\n${toolUsageLines.join('\n')}` : '';
@@ -475,6 +624,8 @@ wss.on('connection', (clientWs) => {
       safeSend({ type: 'trigger_stop_camera_share' });
     } else if (fnName === 'change_theme' && result.success && result.action === 'change_theme') {
       safeSend({ type: 'trigger_theme_change', data: { theme: result.theme } });
+    } else if (fnName === 'bye' && result.success && result.action === 'bye') {
+      safeSend({ type: 'trigger_bye', data: { farewell: result.farewell } });
     }
 
     return { result };
@@ -526,6 +677,7 @@ wss.on('connection', (clientWs) => {
   });
 
   activeManagers.add(manager);
+  syncVoiceWsActiveFlag(activeManagers.size);
 
   // Send initial environment state (Omarchy theme + Live config + running agents) immediately
   getOmarchyTheme().then((theme) => safeSend({ type: 'omarchy_theme', theme })).catch(() => {});
@@ -672,6 +824,7 @@ wss.on('connection', (clientWs) => {
   clientWs.on('close', () => {
     debugLog('Client disconnected');
     activeManagers.delete(manager);
+    syncVoiceWsActiveFlag(activeManagers.size);
     manager.disconnect();
   });
 });
@@ -690,9 +843,49 @@ app.get('/health', async (req, res) => {
       configuredModel: serverLiveConfig.model,
       activeModel: activeManager?.activeModel || null,
       connected: Boolean(activeManager?.setupCompleted),
+      activeSessions: activeManagers.size,
       voice: serverLiveConfig.voice,
     },
+    wakeword: {
+      ...wakewordConfig,
+      status: readWakewordStatus(),
+    },
   });
+});
+
+app.get('/api/wakeword', (req, res) => {
+  res.json({
+    success: true,
+    config: { ...wakewordConfig },
+    sounds: listWakewordSounds(),
+    status: readWakewordStatus(),
+  });
+});
+
+app.post('/api/wakeword', (req, res) => {
+  try {
+    const updated = saveWakewordConfig(req.body || {});
+    broadcastToClients({
+      type: 'wakeword_config',
+      config: updated,
+      sounds: listWakewordSounds(),
+      status: readWakewordStatus(),
+    });
+    res.json({
+      success: true,
+      config: updated,
+      sounds: listWakewordSounds(),
+      status: readWakewordStatus(),
+    });
+  } catch (error) {
+    res.status(400).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/wakeword/preview', (req, res) => {
+  const sound = req.body?.sound || wakewordConfig.sound;
+  const result = playWakewordSound(sound);
+  res.status(result.success ? 200 : 400).json(result);
 });
 
 app.get('/api/live/config', (req, res) => {

@@ -91,6 +91,7 @@ let ENABLED_TOOLS = {
   share_screen: true,
   share_camera: true,
   change_theme: true,
+  bye: true,
 };
 
 // Curated essential tool metadata for UI display (with async behavior support)
@@ -114,6 +115,7 @@ const TOOL_METADATA = {
   share_screen: { name: 'Share Screen', description: 'Live desktop screen sharing', async: true },
   share_camera: { name: 'Share Camera', description: 'Live webcam sharing', async: true },
   change_theme: { name: 'Change Theme', description: 'Switch widget UI theme (includes live Omarchy)', async: true },
+  bye: { name: 'Bye (Dismiss)', description: 'Disconnect Live voice and close widget on farewell', async: false },
 };
 
 // Tool order and async settings (can be customized by user)
@@ -1480,6 +1482,22 @@ async function changeTheme(theme) {
 }
 
 /**
+ * Disconnect Apsara Live voice session and dismiss the overlay widget
+ * @param {string} farewell - Optional short farewell line
+ * @returns {Promise<Object>} Result object
+ */
+async function byeSession(farewell = 'Goodbye!') {
+  const text = String(farewell || 'Goodbye!').trim() || 'Goodbye!';
+  debugLog('tools', `👋 Bye requested: ${text}`);
+  return {
+    success: true,
+    action: 'bye',
+    farewell: text,
+    message: 'Disconnecting Live voice and closing Apsara widget.',
+  };
+}
+
+/**
  * Generate an image using Nano Banana (Gemini Image Generation)
  * @param {string} prompt - Text description of the image to generate
  * @param {string} model - Model to use: 'flash' (gemini-2.5-flash-image) or 'pro' (gemini-3-pro-image-preview)
@@ -2074,6 +2092,22 @@ function getToolDeclarations() {
     }, 'change_theme'));
   }
 
+  if (ENABLED_TOOLS.bye) {
+    functionDeclarations.push(addBehavior({
+      name: 'bye',
+      description: 'End the conversation, disconnect Apsara Live voice, and hide/close the widget. ALWAYS call this immediately when the user says bye, goodbye, see you later, sleep, or asks to turn off or close Apsara.',
+      parameters: {
+        type: 'object',
+        properties: {
+          farewell: {
+            type: 'string',
+            description: 'Very brief goodbye line (e.g. "Bye!")'
+          }
+        }
+      }
+    }, 'bye'));
+  }
+
   // Add custom function declarations if any exist
   if (functionDeclarations.length > 0) {
     declarations.push({ functionDeclarations });
@@ -2221,7 +2255,10 @@ async function executeTool(functionName, args) {
       
       case 'change_theme':
         return await changeTheme(args.theme);
-      
+
+      case 'bye':
+        return await byeSession(args.farewell);
+
       default:
         return { success: false, error: `Unknown function: ${functionName}` };
     }

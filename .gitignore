@@ -51,6 +51,12 @@ Thumbs.db
 /backend/node_modules/
 /backend/.env
 /backend/server.log
+/backend/temp_screenshot.png
+
+# Python
+__pycache__/
+*.py[cod]
+*.kw
 
 # Temporary files
 *.tmp
