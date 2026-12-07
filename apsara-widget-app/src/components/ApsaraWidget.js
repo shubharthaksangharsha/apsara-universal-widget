@@ -675,28 +675,34 @@ const ApsaraWidget = () => {
         // Trigger screen sharing from voice command
         debugLog('🖥️ Voice command: Start screen share', message.data);
         if (!isScreenSharing) {
-          // Update resolution if provided
           if (message.data?.resolution) {
             setSelectedResolution(message.data.resolution);
             localStorage.setItem('apsara-screen-resolution', message.data.resolution);
           }
-          // Start screen share
-          setTimeout(() => startScreenShare(), 100); // Small delay to ensure state is updated
+          setTimeout(() => startScreenShare(), 100);
         }
+        break;
+
+      case 'trigger_stop_screen_share':
+        debugLog('🛑 Voice command: Stop screen share');
+        stopScreenShare();
         break;
 
       case 'trigger_camera_share':
         // Trigger camera sharing from voice command
         debugLog('📷 Voice command: Start camera', message.data);
         if (!isCameraActive) {
-          // Update resolution if provided
           if (message.data?.resolution) {
             setSelectedCameraResolution(message.data.resolution);
             localStorage.setItem('apsara-camera-resolution', message.data.resolution);
           }
-          // Start camera
-          setTimeout(() => startCamera(), 100); // Small delay to ensure state is updated
+          setTimeout(() => startCamera(), 100);
         }
+        break;
+
+      case 'trigger_stop_camera_share':
+        debugLog('🛑 Voice command: Stop camera share');
+        stopCamera();
         break;
 
       case 'trigger_theme_change':
@@ -782,17 +788,19 @@ const ApsaraWidget = () => {
 
       // IMPORTANT: Keep reference to avoid garbage collection
       let isCapturing = true;
-      
+      let noiseFloor = 0.003;
+      let agcGain = 2.0;
+
       processor.onaudioprocess = (e) => {
         if (!isCapturing) return;
-        
+
         // Check mute status FIRST before anything else
         const muted = isMutedRef.current;
         if (muted) {
           micBargeStreakRef.current = 0;
           return;
         }
-        
+
         const ws = wsRef.current;
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
@@ -802,11 +810,16 @@ const ApsaraWidget = () => {
           sumSq += inputData[i] * inputData[i];
         }
         const rms = Math.sqrt(sumSq / inputData.length);
-        if (isPlayingRef.current && rms > 0.045) {
+        if (!isPlayingRef.current && rms < Math.max(0.025, noiseFloor * 2.5)) {
+          noiseFloor = noiseFloor * 0.94 + rms * 0.06;
+        }
+
+        const bargeThresh = Math.max(0.016, noiseFloor * 3.8);
+        if (isPlayingRef.current && rms >= bargeThresh) {
           micBargeStreakRef.current += 1;
           if (micBargeStreakRef.current >= 2) {
             micBargeStreakRef.current = 0;
-            suppressAudioUntilRef.current = performance.now() + 650;
+            suppressAudioUntilRef.current = performance.now() + 2500;
             stopAudioPlayback();
             setStatusText('Listening...');
             try {
@@ -819,7 +832,20 @@ const ApsaraWidget = () => {
           micBargeStreakRef.current = 0;
         }
 
-        const pcmData = convertToPCM16(inputData);
+        // Smooth digital gain normalization so quiet laptop mics transmit clean speech
+        const baseGain = noiseFloor < 0.005 ? 2.6 : 1.3;
+        if (rms > Math.max(0.007, noiseFloor * 2.4)) {
+          const desired = Math.min(4.5, Math.max(1.0, 0.14 / Math.max(rms, 0.007)));
+          agcGain += (desired - agcGain) * 0.25;
+        } else {
+          agcGain += (baseGain - agcGain) * 0.06;
+        }
+        const gained = new Float32Array(inputData.length);
+        for (let i = 0; i < inputData.length; i++) {
+          gained[i] = Math.max(-1, Math.min(1, inputData[i] * agcGain));
+        }
+
+        const pcmData = convertToPCM16(gained);
         const base64Audio = btoa(String.fromCharCode(...new Uint8Array(pcmData)));
 
         try {
@@ -1305,16 +1331,9 @@ const ApsaraWidget = () => {
       canvas.height = resolution.height;
       const ctx = canvas.getContext('2d');
 
-      const diffCanvas = document.createElement('canvas');
-      diffCanvas.width = 64;
-      diffCanvas.height = 36;
-      const diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true });
-      let prevThumbData = null;
-      let lastFrameSentAt = 0;
-
       console.log(`✅ Screen sharing started: ${resolution.label} (${canvas.width}x${canvas.height})`);
 
-      // Capture with smart change gating when Proactive Video is active
+      // Stream continuously at 1 FPS so Gemini 4 Live Proactive Video decides natively when to respond
       screenCaptureIntervalRef.current = setInterval(() => {
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
           debugLog('⚠️ WebSocket not ready, stopping screen share');
@@ -1323,34 +1342,6 @@ const ApsaraWidget = () => {
         }
 
         try {
-          const proactiveOn = liveConfigRef.current?.proactiveVideo !== false;
-          const now = Date.now();
-          let shouldSend = true;
-          let currentThumb = null;
-
-          if (proactiveOn && diffCtx) {
-            diffCtx.drawImage(video, 0, 0, diffCanvas.width, diffCanvas.height);
-            currentThumb = diffCtx.getImageData(0, 0, diffCanvas.width, diffCanvas.height).data;
-            let changed = 0;
-            const total = currentThumb.length / 4;
-            if (!prevThumbData) {
-              shouldSend = true;
-            } else {
-              for (let i = 0; i < currentThumb.length; i += 4) {
-                const delta =
-                  Math.abs(currentThumb[i] - prevThumbData[i]) +
-                  Math.abs(currentThumb[i + 1] - prevThumbData[i + 1]) +
-                  Math.abs(currentThumb[i + 2] - prevThumbData[i + 2]);
-                if (delta > 54) changed += 1;
-              }
-              const diffRatio = total > 0 ? changed / total : 1;
-              const elapsed = now - lastFrameSentAt;
-              shouldSend = (diffRatio >= 0.03 && elapsed >= 1800) || elapsed >= 10000;
-            }
-          }
-
-          if (!shouldSend) return;
-
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
           const dataURL = canvas.toDataURL('image/jpeg', 0.8);
           const base64data = dataURL.split(',')[1];
@@ -1360,13 +1351,10 @@ const ApsaraWidget = () => {
             data: base64data,
             mimeType: 'image/jpeg'
           }));
-
-          if (currentThumb) prevThumbData = new Uint8ClampedArray(currentThumb);
-          lastFrameSentAt = now;
         } catch (err) {
           console.error('Error capturing frame:', err);
         }
-      }, 650);
+      }, 1000);
       
       // Handle stream end (user clicks "Stop sharing")
       stream.getVideoTracks()[0].onended = () => {

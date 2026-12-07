@@ -67,8 +67,8 @@ let serverLiveConfig = {
   vadMode: 'auto',
   startSensitivity: 'HIGH',
   endSensitivity: 'LOW',
-  prefixPaddingMs: 60,
-  silenceDurationMs: 380,
+  prefixPaddingMs: 20,
+  silenceDurationMs: 320,
   mediaResolution: 'MEDIA_RESOLUTION_HIGH',
   contextCompression: true,
   defaultScheduling: 'WHEN_IDLE',
@@ -228,7 +228,7 @@ function generateSystemPrompt() {
   if (enabledTools.open_url) toolUsageLines.push('- open_url: Open URLs in browser');
   if (enabledTools.generate_image) toolUsageLines.push('- generate_image: Generate images from text descriptions');
   if (enabledTools.computer_use) toolUsageLines.push('- computer_use: Mouse & keyboard control using screen coordinates');
-  if (enabledTools.share_screen) toolUsageLines.push('- share_screen / share_camera: Start live screen or camera video stream');
+  if (enabledTools.share_screen) toolUsageLines.push('- share_screen / share_camera: Start or stop live screen or camera video stream (`action: "start"` or `action: "stop"` — always call with `"stop"` when user asks to stop sharing)');
   if (enabledTools.change_theme) toolUsageLines.push('- change_theme: Change widget theme (omarchy, light, dark, nightly, dracula, monokai, nord, solarized-light, solarized-dark)');
   if (enabledTools.googleSearch) toolUsageLines.push('- Google Search: Automatic real-time web grounding');
 
@@ -467,8 +467,12 @@ wss.on('connection', (clientWs) => {
       });
     } else if (fnName === 'share_screen' && result.success && result.action === 'start_screen_share') {
       safeSend({ type: 'trigger_screen_share', data: { resolution: result.resolution } });
+    } else if (fnName === 'share_screen' && result.success && result.action === 'stop_screen_share') {
+      safeSend({ type: 'trigger_stop_screen_share' });
     } else if (fnName === 'share_camera' && result.success && result.action === 'start_camera') {
       safeSend({ type: 'trigger_camera_share', data: { resolution: result.resolution } });
+    } else if (fnName === 'share_camera' && result.success && result.action === 'stop_camera') {
+      safeSend({ type: 'trigger_stop_camera_share' });
     } else if (fnName === 'change_theme' && result.success && result.action === 'change_theme') {
       safeSend({ type: 'trigger_theme_change', data: { theme: result.theme } });
     }

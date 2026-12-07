@@ -1144,29 +1144,46 @@ async function openUrl(url) {
  * @param {string} resolution - Screen resolution (e.g., '1920x1080', '3072x1920')
  * @returns {Promise<Object>} Result object
  */
-async function shareScreen(resolution = null) {
+async function shareScreen(actionOrResolution = null, maybeResolution = null) {
   try {
-    // This tool sends a message to the frontend to trigger screen sharing
-    // The frontend will use the provided resolution or fall back to UI selection
-    
+    let action = 'start';
+    let resolution = null;
+    if (actionOrResolution && typeof actionOrResolution === 'object') {
+      action = String(actionOrResolution.action || 'start').toLowerCase();
+      resolution = actionOrResolution.resolution || null;
+    } else if (actionOrResolution === 'stop' || actionOrResolution === 'start') {
+      action = actionOrResolution;
+      resolution = maybeResolution;
+    } else {
+      resolution = actionOrResolution;
+    }
+
+    if (action === 'stop') {
+      return {
+        success: true,
+        action: 'stop_screen_share',
+        message: 'Stopped screen sharing',
+        note: 'Screen sharing stopped in the UI',
+      };
+    }
+
     const availableResolutions = [
       '1280x720', '1920x1080', '2560x1440', '3072x1920', '3840x2160'
     ];
-    
-    // Validate resolution if provided
+
     if (resolution && !availableResolutions.includes(resolution)) {
       return {
         success: false,
         error: `Invalid resolution: ${resolution}. Available: ${availableResolutions.join(', ')}`
       };
     }
-    
+
     return {
       success: true,
       action: 'start_screen_share',
       resolution: resolution,
-      message: resolution 
-        ? `Starting screen share at ${resolution}` 
+      message: resolution
+        ? `Starting screen share at ${resolution}`
         : 'Starting screen share at default resolution',
       note: 'Screen sharing will be initiated in the UI'
     };
@@ -1177,33 +1194,50 @@ async function shareScreen(resolution = null) {
 }
 
 /**
- * Share camera with Apsara (triggers camera sharing in the frontend)
- * @param {string} resolution - Camera resolution (e.g., '640x480', '1280x720')
+ * Share or stop camera with Apsara (triggers camera sharing in the frontend)
+ * @param {string|Object} actionOrResolution - 'start'/'stop', resolution string, or { action, resolution }
  * @returns {Promise<Object>} Result object
  */
-async function shareCamera(resolution = null) {
+async function shareCamera(actionOrResolution = null, maybeResolution = null) {
   try {
-    // This tool sends a message to the frontend to trigger camera sharing
-    // The frontend will use the provided resolution or fall back to UI selection
-    
+    let action = 'start';
+    let resolution = null;
+    if (actionOrResolution && typeof actionOrResolution === 'object') {
+      action = String(actionOrResolution.action || 'start').toLowerCase();
+      resolution = actionOrResolution.resolution || null;
+    } else if (actionOrResolution === 'stop' || actionOrResolution === 'start') {
+      action = actionOrResolution;
+      resolution = maybeResolution;
+    } else {
+      resolution = actionOrResolution;
+    }
+
+    if (action === 'stop') {
+      return {
+        success: true,
+        action: 'stop_camera',
+        message: 'Stopped camera sharing',
+        note: 'Camera sharing stopped in the UI',
+      };
+    }
+
     const availableResolutions = [
       '640x480', '1280x720', '1920x1080'
     ];
-    
-    // Validate resolution if provided
+
     if (resolution && !availableResolutions.includes(resolution)) {
       return {
         success: false,
         error: `Invalid resolution: ${resolution}. Available: ${availableResolutions.join(', ')}`
       };
     }
-    
+
     return {
       success: true,
       action: 'start_camera',
       resolution: resolution,
-      message: resolution 
-        ? `Starting camera at ${resolution}` 
+      message: resolution
+        ? `Starting camera at ${resolution}`
         : 'Starting camera at default resolution',
       note: 'Camera sharing will be initiated in the UI'
     };
@@ -1850,14 +1884,19 @@ function getToolDeclarations() {
   if (ENABLED_TOOLS.share_screen) {
     functionDeclarations.push(addBehavior({
       name: 'share_screen',
-      description: 'Share screen with Apsara. You can see what the user is doing on their screen. Optional resolution parameter (e.g., "1920x1080", "3072x1920"). If not specified, uses current UI selection.',
+      description: 'Start or stop sharing the user screen with Apsara. Use action="start" when asked to share/see the screen, and ALWAYS call action="stop" when asked to stop/close/end screen sharing so the UI closes cleanly.',
       parameters: {
         type: 'object',
         properties: {
+          action: {
+            type: 'string',
+            enum: ['start', 'stop'],
+            description: 'Whether to start or stop screen sharing (default: start)'
+          },
           resolution: { 
             type: 'string',
             enum: ['1280x720', '1920x1080', '2560x1440', '3072x1920', '3840x2160'],
-            description: 'Screen capture resolution. Default: uses current UI selection' 
+            description: 'Screen capture resolution when starting. Default: uses current UI selection' 
           }
         },
         required: []
@@ -1868,14 +1907,19 @@ function getToolDeclarations() {
   if (ENABLED_TOOLS.share_camera) {
     functionDeclarations.push(addBehavior({
       name: 'share_camera',
-      description: 'Share camera with Apsara. You can see the user through their camera. Optional resolution parameter (e.g., "640x480", "1280x720"). If not specified, uses current UI selection.',
+      description: 'Start or stop sharing the webcam with Apsara. Use action="start" to open camera and ALWAYS call action="stop" when asked to turn off/stop the camera.',
       parameters: {
         type: 'object',
         properties: {
+          action: {
+            type: 'string',
+            enum: ['start', 'stop'],
+            description: 'Whether to start or stop camera sharing (default: start)'
+          },
           resolution: { 
             type: 'string',
             enum: ['640x480', '1280x720', '1920x1080'],
-            description: 'Camera capture resolution. Default: uses current UI selection' 
+            description: 'Camera capture resolution when starting. Default: uses current UI selection' 
           }
         },
         required: []
@@ -2170,10 +2214,10 @@ async function executeTool(functionName, args) {
         return await omarchyPluginBridge(args.plugin, args.command, args.payload);
 
       case 'share_screen':
-        return await shareScreen(args.resolution);
+        return await shareScreen(args);
       
       case 'share_camera':
-        return await shareCamera(args.resolution);
+        return await shareCamera(args);
       
       case 'change_theme':
         return await changeTheme(args.theme);

@@ -185,8 +185,8 @@ class LiveSessionManager {
       vadMode: initialConfig.vadMode || 'auto', // 'auto' | 'manual'
       startSensitivity: initialConfig.startSensitivity || 'HIGH',
       endSensitivity: initialConfig.endSensitivity || 'LOW',
-      prefixPaddingMs: Number(initialConfig.prefixPaddingMs ?? 60),
-      silenceDurationMs: Number(initialConfig.silenceDurationMs ?? 380),
+      prefixPaddingMs: Number(initialConfig.prefixPaddingMs ?? 20),
+      silenceDurationMs: Number(initialConfig.silenceDurationMs ?? 320),
       mediaResolution: initialConfig.mediaResolution || 'MEDIA_RESOLUTION_HIGH',
       contextCompression: initialConfig.contextCompression !== false,
       defaultScheduling: initialConfig.defaultScheduling || 'WHEN_IDLE',
@@ -328,8 +328,8 @@ class LiveSessionManager {
           endOfSpeechSensitivity:
             END_SENSITIVITY_MAP[this.config.endSensitivity] ||
             EndSensitivity.END_SENSITIVITY_LOW,
-          prefixPaddingMs: Math.max(20, Number(this.config.prefixPaddingMs) || 60),
-          silenceDurationMs: Math.max(100, Number(this.config.silenceDurationMs) || 380),
+          prefixPaddingMs: Math.max(20, Number(this.config.prefixPaddingMs) || 20),
+          silenceDurationMs: Math.max(100, Number(this.config.silenceDurationMs) || 320),
         },
       };
     }
@@ -854,7 +854,7 @@ class LiveSessionManager {
    * while user speech is already streaming to Gemini Live VAD.
    */
   clientInterrupt() {
-    this._suppressOldAudioUntil = Date.now() + 750;
+    this._suppressOldAudioUntil = Date.now() + 2500;
     this.outputTranscriptBuf = '';
     if (this.session && this.config.vadMode === 'manual') {
       try {

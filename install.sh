@@ -109,7 +109,7 @@ mkdir -p "$HYPR_DIR"
 TS="$(date +%Y%m%d%H%M%S)"
 cat >"$HYPR_DIR/apsara-widget.lua" <<'EOF'
 -- Apsara Assistant (Omarchy Plugin + Floating Electron Widget)
-o.bind("SUPER + CTRL + A", "Apsara Assistant", "apsara-widget toggle")
+o.bind("SUPER + ALT + A", "Apsara Assistant", "apsara-widget toggle")
 
 o.window("^apsara-widget$", {
   float = true,
@@ -167,6 +167,6 @@ PY
 fi
 
 echo "✅ Apsara Assistant installed!"
-echo "   - Toggle overlay: Super+Ctrl+A  OR  apsara-widget toggle"
+echo "   - Toggle overlay: Super+Alt+A  OR  apsara-widget toggle"
 echo "   - JSON Agent API: apsara-widget api tools"
 echo "   - Configure key : $STATE_DIR/env"

@@ -185,53 +185,26 @@ class SimpleWebSocket:
 
 # ==================== Audio & Wayland Vision Daemon ====================
 
-def pcm16_rms_level(pcm_bytes: bytes) -> float:
+def pcm16_raw_rms(pcm_bytes: bytes) -> float:
     count = len(pcm_bytes) // 2
     if count == 0:
         return 0.0
     samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
     total = sum(s * s for s in samples)
-    rms = math.sqrt(total / count) / 32768.0
-    return round(min(1.0, rms * 3.8), 3)
+    return math.sqrt(total / count) / 32768.0
 
 
-def ppm_diff_ratio(prev_ppm: bytes | None, curr_ppm: bytes) -> float:
-    """Fast stdlib visual change ratio across 0.05-scale P6 PPM thumbnails."""
-    if not curr_ppm:
-        return 0.0
-    if not prev_ppm or len(prev_ppm) != len(curr_ppm):
-        return 1.0
+def pcm16_rms_level(pcm_bytes: bytes) -> float:
+    return round(min(1.0, pcm16_raw_rms(pcm_bytes) * 3.8), 3)
 
-    def _pixel_offset(buf: bytes) -> int:
-        # P6 header has 3 whitespace/newline tokens before raw RGB bytes (skip comments)
-        idx = 0
-        fields = 0
-        n = len(buf)
-        while idx < n and fields < 4:
-            while idx < n and buf[idx] in (9, 10, 13, 32):
-                idx += 1
-            if idx < n and buf[idx] == 35:  # '#'
-                while idx < n and buf[idx] != 10:
-                    idx += 1
-                continue
-            start = idx
-            while idx < n and buf[idx] not in (9, 10, 13, 32):
-                idx += 1
-            if idx > start:
-                fields += 1
-        return min(n, idx + 1)
 
-    off = _pixel_offset(curr_ppm)
-    if off != _pixel_offset(prev_ppm) or off >= len(curr_ppm):
-        return 1.0
-
-    changed = 0
-    sampled = 0
-    for i in range(off, len(curr_ppm), 3):
-        sampled += 1
-        if abs(curr_ppm[i] - prev_ppm[i]) > 18:
-            changed += 1
-    return (changed / sampled) if sampled else 0.0
+def pcm16_apply_gain(pcm_bytes: bytes, gain: float) -> bytes:
+    if abs(gain - 1.0) < 0.05 or not pcm_bytes:
+        return pcm_bytes
+    count = len(pcm_bytes) // 2
+    samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
+    scaled = [max(-32767, min(32767, int(s * gain))) for s in samples]
+    return struct.pack(f"<{count}h", *scaled)
 
 
 def emit(obj: dict) -> None:
@@ -257,40 +230,68 @@ class ApsaraDaemon:
         self.play_queue: deque[tuple[int, bytes]] = deque()
         self.play_event = threading.Event()
         self.play_gen = 0
+        self.is_playing_audio = False
+        self.direct_headphone_mode = False
         self.aec_module_id: str | None = None
         self.aec_source_name: str | None = None
         self.last_mic_emit = 0.0
         self.last_spk_emit = 0.0
         self.speaking_until = 0.0
         self.suppress_audio_until = 0.0
-        self._last_screen_thumb: bytes | None = None
-        self._last_screen_sent = 0.0
+
+    def _default_sink_is_headphone(self) -> bool:
+        try:
+            sink = subprocess.check_output(
+                ["pactl", "get-default-sink"], text=True, stderr=subprocess.DEVNULL, timeout=1.0
+            ).strip().lower()
+            return any(k in sink for k in ("bluez", "headphone", "headset", "earbud", "airpod"))
+        except Exception:
+            return False
+
+    def _unload_stale_aec_modules(self) -> None:
+        try:
+            mods = subprocess.check_output(
+                ["pactl", "list", "modules", "short"], text=True, stderr=subprocess.DEVNULL, timeout=1.0
+            )
+            for line in mods.splitlines():
+                if "module-echo-cancel" in line and "apsara_aec" in line:
+                    mid = line.split()[0]
+                    subprocess.run(
+                        ["pactl", "unload-module", mid],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                    )
+        except Exception:
+            pass
 
     def _ensure_aec_source(self) -> str | None:
-        if self.aec_source_name:
-            return self.aec_source_name
         if not shutil.which("pactl"):
             return None
+        self._unload_stale_aec_modules()
+        # On headphones/Bluetooth, speaker bleed does not enter the laptop mic;
+        # skipping WebRTC AEC avoids Bluetooth A2DP latency drift and voice gating.
+        if self._default_sink_is_headphone():
+            self.direct_headphone_mode = True
+            self.aec_module_id = None
+            self.aec_source_name = None
+            return None
+        self.direct_headphone_mode = False
+        if self.aec_source_name and self.aec_module_id:
+            return self.aec_source_name
         try:
-            out = subprocess.check_output(
-                ["pactl", "list", "sources", "short"], text=True, stderr=subprocess.DEVNULL
-            )
-            for line in out.splitlines():
-                if "apsara_aec_mic" in line:
-                    self.aec_source_name = "apsara_aec_mic"
-                    return self.aec_source_name
             mod_out = subprocess.check_output(
                 [
                     "pactl",
                     "load-module",
                     "module-echo-cancel",
-                    "aec_method=webrtc",
+                    "library.name=aec/libspa-aec-webrtc",
                     "source_name=apsara_aec_mic",
                     "sink_name=apsara_aec_spk",
-                    "aec_args=analog_gain_control=0",
                 ],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                timeout=2.0,
             ).strip()
             if mod_out.isdigit():
                 self.aec_module_id = mod_out
@@ -339,6 +340,7 @@ class ApsaraDaemon:
         with self.play_lock:
             self.play_gen += 1
             self.play_queue.clear()
+            self.is_playing_audio = False
             self.speaking_until = 0.0
             self.play_event.set()
             proc = self.play_proc
@@ -372,6 +374,7 @@ class ApsaraDaemon:
             gen = self.play_gen
             for i in range(0, len(pcm_bytes), frame_size):
                 self.play_queue.append((gen, pcm_bytes[i : i + frame_size]))
+            self.is_playing_audio = True
             self.speaking_until = max(self.speaking_until, time.monotonic() + 0.3)
             self.play_event.set()
 
@@ -385,6 +388,7 @@ class ApsaraDaemon:
                 if self.play_queue:
                     item = self.play_queue.popleft()
                 else:
+                    self.is_playing_audio = False
                     self.play_event.clear()
 
             if item is None:
@@ -415,20 +419,25 @@ class ApsaraDaemon:
                 if not self.voice_active or self.play_gen != gen:
                     continue
 
+            proc = None
             with self.play_lock:
                 if not self.voice_active or self.play_gen != gen:
                     continue
                 if not self.play_proc or self.play_proc.poll() is not None:
                     self.play_proc = self._start_playback()
                 proc = self.play_proc
-                if not proc or not proc.stdin:
-                    continue
-                try:
-                    proc.stdin.write(frame)
-                    proc.stdin.flush()
-                except Exception:
-                    self.play_proc = None
-                    continue
+            if not proc or not proc.stdin:
+                continue
+
+            # Write outside play_lock so _mic_loop and _stop_playback never stall behind PipeWire
+            try:
+                proc.stdin.write(frame)
+                proc.stdin.flush()
+            except Exception:
+                with self.play_lock:
+                    if self.play_proc is proc:
+                        self.play_proc = None
+                continue
 
             now = time.monotonic()
             if next_frame_ts < now - 0.15:
@@ -584,6 +593,10 @@ class ApsaraDaemon:
                     self.screen_sharing = True
                     emit({"event": "screen_share_state", "active": True})
 
+                elif mtype == "trigger_stop_screen_share":
+                    self.screen_sharing = False
+                    emit({"event": "screen_share_state", "active": False})
+
                 elif mtype == "error":
                     emit({"event": "error", "message": msg.get("error") or msg.get("message") or "Live error"})
         except Exception as exc:
@@ -618,8 +631,9 @@ class ApsaraDaemon:
             )
             chunk_bytes = 1024  # 32ms @ 16kHz 16-bit mono for fast barge-in
             speech_streak = 0
-            barge_thresh = 0.16 if source_name else 0.52
-            req_streak = 2 if source_name else 4
+            noise_floor = 0.0025
+            agc_gain = 2.6
+            low_echo_mode = self.direct_headphone_mode or bool(source_name)
             while self.voice_active and self.rec_proc and self.rec_proc.stdout:
                 data = self.rec_proc.stdout.read(chunk_bytes)
                 if not data:
@@ -627,15 +641,32 @@ class ApsaraDaemon:
                 if self.muted:
                     speech_streak = 0
                     continue
-                lvl = pcm16_rms_level(data)
+
+                raw_rms = pcm16_raw_rms(data)
                 now = time.monotonic()
-                with self.play_lock:
-                    is_speaking_now = now < self.speaking_until or bool(self.play_queue)
-                if is_speaking_now and lvl >= barge_thresh:
+                is_speaking_now = (now < self.speaking_until) or self.is_playing_audio
+
+                if not is_speaking_now and raw_rms < max(0.025, noise_floor * 2.5):
+                    noise_floor = noise_floor * 0.94 + raw_rms * 0.06
+
+                # Smooth digital gain normalization so quiet -31 dB hardware mics transmit clear speech
+                base_gain = 2.8 if noise_floor < 0.005 else 1.5
+                if raw_rms > max(0.007, noise_floor * 2.4):
+                    desired_gain = min(5.0, max(1.0, 0.14 / max(raw_rms, 0.007)))
+                    agc_gain += (desired_gain - agc_gain) * 0.28
+                else:
+                    agc_gain += (base_gain - agc_gain) * 0.06
+                boosted = pcm16_apply_gain(data, agc_gain)
+                lvl = pcm16_rms_level(boosted)
+
+                # Adaptive local barge-in threshold
+                barge_rms = max(0.015, min(0.08, noise_floor * 4.0)) if low_echo_mode else max(0.11, noise_floor * 6.0)
+                req_streak = 2 if low_echo_mode else 3
+                if is_speaking_now and raw_rms >= barge_rms:
                     speech_streak += 1
                     if speech_streak >= req_streak:
                         speech_streak = 0
-                        self.suppress_audio_until = now + 0.65
+                        self.suppress_audio_until = now + 2.5
                         self._stop_playback()
                         emit({
                             "event": "voice_state",
@@ -648,8 +679,9 @@ class ApsaraDaemon:
                             self.ws.send_json({"type": "interrupt"})
                 else:
                     speech_streak = 0
+
                 if self.ws and not self.ws.closed:
-                    b64 = base64.b64encode(data).decode("ascii")
+                    b64 = base64.b64encode(boosted).decode("ascii")
                     self.ws.send_json({"type": "audio", "data": b64})
                 if now > self.speaking_until and now - self.last_mic_emit > 0.06:
                     self.last_mic_emit = now
@@ -658,68 +690,34 @@ class ApsaraDaemon:
             pass
 
     def _screen_loop(self) -> None:
+        """Stream active monitor continuously at 1 FPS so Gemini 4 Live Proactive Video evaluates screen changes natively."""
         if not shutil.which("grim"):
             return
         while self.voice_active:
-            if not self.screen_sharing or not self.ws or self.ws.closed:
-                self._last_screen_thumb = None
-                self._last_screen_sent = 0.0
-                time.sleep(0.35)
-                continue
-
-            now = time.monotonic()
-            mon_args: list[str] = []
-            try:
-                mon_raw = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=0.6)
-                mons = json.loads(mon_raw)
-                focused = next((m for m in mons if m.get("focused")), None)
-                if focused and focused.get("name"):
-                    mon_args = ["-o", focused["name"]]
-            except Exception:
-                pass
-
-            should_send = not self.proactive_video
-            diff = 1.0
-            thumb = None
-
-            if self.proactive_video:
+            if self.screen_sharing and self.ws and not self.ws.closed:
                 try:
-                    thumb = subprocess.check_output(
-                        ["grim", "-t", "ppm", "-s", "0.05", *mon_args, "-"],
-                        stderr=subprocess.DEVNULL,
-                        timeout=1.5,
-                    )
-                    diff = ppm_diff_ratio(self._last_screen_thumb, thumb)
-                    elapsed = now - self._last_screen_sent
-                    should_send = (
-                        self._last_screen_thumb is None
-                        or (diff >= 0.025 and elapsed >= 1.8)
-                        or elapsed >= 12.0
-                    )
-                except Exception:
-                    # Fallback interval if ppm scaling fails on an exotic output
-                    should_send = (now - self._last_screen_sent) >= 2.2
-
-            if should_send:
-                try:
-                    img = subprocess.check_output(
-                        ["grim", "-t", "jpeg", "-q", "72", *mon_args, "-"],
-                        stderr=subprocess.DEVNULL,
-                        timeout=2.0,
-                    )
+                    cmd = ["grim", "-t", "jpeg", "-q", "72"]
+                    try:
+                        mon_raw = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=0.6)
+                        mons = json.loads(mon_raw)
+                        focused = next((m for m in mons if m.get("focused")), None)
+                        if focused and focused.get("name"):
+                            cmd.extend(["-o", focused["name"]])
+                    except Exception:
+                        pass
+                    cmd.append("-")
+                    img = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2.0)
                     if img and self.ws and not self.ws.closed:
                         self.ws.send_json({
                             "type": "video",
                             "data": base64.b64encode(img).decode("ascii"),
                             "mimeType": "image/jpeg",
                         })
-                        if thumb is not None:
-                            self._last_screen_thumb = thumb
-                        self._last_screen_sent = time.monotonic()
                 except Exception:
                     pass
-
-            time.sleep(0.75 if self.proactive_video else 1.2)
+                time.sleep(1.0)
+            else:
+                time.sleep(0.35)
 
     def refresh_snapshot(self) -> None:
         health = http_json("GET", "/health")

@@ -4,7 +4,7 @@
 
 <p align="center">
   A floating <b>Siri-Robot</b> voice &amp; desktop AI companion powered by <b>Gemini Live</b> and <b>Gemini 4 Background Agents</b>, built natively for <a href="https://omarchy.org">Omarchy</a> and cross-platform Web / Electron.<br>
-  Press <b>Super + Ctrl + A</b> anywhere to talk to Apsara, share your screen, control Hyprland &amp; Omarchy plugins, or delegate long tasks to Gemini 4 agents.
+  Press <b>Super + Alt + A</b> anywhere to talk to Apsara, share your screen, control Hyprland &amp; Omarchy plugins, or delegate long tasks to Gemini 4 agents.
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@ Apsara Assistant combines a hardware-accelerated native **Omarchy Shell overlay 
 
 **Siri-Robot Core.** Blends Apple Siri's spinning iridescent plasma ring and live audio-reactive sine-wave canvas ribbons (`SiriRobotCore.js` / `ApsaraSiriCore.qml`) with Shubharthak's animated Pixel Robot (`mysecondwebsite/robot-sprites`): pulsing antenna, blinking visor eyes, 3-bar amplitude-reactive mouth, tilting head, ear-cupping `listen` pose, finger-to-lips `shh` mute pose, `thinking` chin pose, and speaking gestures.
 
-**Gemini Live Engine (`gemini-4-live` + `gemini-3.1-flash-live-preview`).** Uses `gemini-4-live` as the primary Live model with automatic failover to `gemini-3.1-flash-live-preview`. Supports **Proactive Video & Proactive Audio** (spotting meaningful screen/camera activity and speaking automatically when relevant, gated by pixel-change detection), instant voice barge-in interruption (`START_OF_ACTIVITY_INTERRUPTS` + 30ms paced PipeWire playback queue + WebRTC AEC), `contextWindowCompression` for unlimited audio/video length, 2-hour `sessionResumption`, graceful `goAway` reconnects, accumulated full-turn input/output audio transcription, Auto & Manual Push-to-Talk (`activityStart` / `activityEnd`) VAD, `NON_BLOCKING` / `BLOCKING` tool scheduling, and ephemeral token minting.
+**Gemini Live Engine (`gemini-4-live` + `gemini-3.1-flash-live-preview`).** Uses `gemini-4-live` as the primary Live model with automatic failover to `gemini-3.1-flash-live-preview`. Supports **Proactive Video & Proactive Audio** (streams live 1 FPS video so Gemini Live observes screen/camera changes natively and speaks proactively when something meaningful happens), instant voice barge-in interruption (`START_OF_ACTIVITY_INTERRUPTS` + 30ms paced PipeWire playback + adaptive software mic gain & echo cancellation), `contextWindowCompression` for unlimited audio/video length, 2-hour `sessionResumption`, graceful `goAway` reconnects, accumulated full-turn input/output audio transcription, Auto & Manual Push-to-Talk (`activityStart` / `activityEnd`) VAD, `NON_BLOCKING` / `BLOCKING` tool scheduling, and ephemeral token minting.
 
 **Gemini 4 Background Agents.** Launch asynchronous tasks via the Interactions API (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, `deep-research-preview-04-2026`, and `antigravity-preview-09-2026`) right from voice or the **Gemini 4 Agents** drawer. Runs stream with `last_event_id` SSE recovery, persist across restarts, support cancellation, and automatically report results back into active voice sessions.
 
@@ -55,7 +55,7 @@ cd ~/apsara-universal-widget && ./install.sh
 - the `apsara-widget` command in `~/.local/bin/apsara-widget`;
 - the native shell plugin (`overlay` + `bar-widget`) in `~/.config/omarchy/plugins/apsara.widget/`;
 - the `apsara-widget-backend.service` systemd user unit (Node.js port `3000`);
-- the **Super + Ctrl + A** Hyprland hotkey and `^apsara-widget$` floating window rule;
+- the **Super + Alt + A** Hyprland hotkey and `^apsara-widget$` floating window rule;
 - the desktop entry and **Omarchy Menu** entry (`Trigger -> Apsara Assistant`).
 
 Add your `GEMINI_API_KEY` inside `~/.config/apsara-widget/env` (or `backend/.env`) if not already configured.
@@ -81,7 +81,7 @@ apsara-widget electron      # Launches borderless floating Electron widget
 
 | Keys / Control | Action |
 | --- | --- |
-| `Super + Ctrl + A` | Toggle the native Apsara Omarchy overlay anywhere |
+| `Super + Alt + A` | Toggle the native Apsara Omarchy overlay anywhere |
 | Bar Widget Icon (`󰚩`) | Toggle Apsara directly from the Omarchy top bar |
 | Click Siri-Robot Orb | Connect/disconnect Gemini Live voice session |
 | `Esc` | Close open drawers/text bar, or dismiss the overlay |

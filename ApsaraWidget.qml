@@ -236,7 +236,12 @@ Item {
       root.audioLevel = Number(msg.level || 0)
       if (msg.speaking !== undefined) {
         root.voiceSpeaking = Boolean(msg.speaking)
-        if (msg.speaking) root.statusText = "Speaking..."
+        if (msg.speaking) {
+          root.statusText = "Speaking..."
+        } else if (root.voiceConnected) {
+          root.statusText = "Listening..."
+          if (root.streamActive) root.finishStreamingTurn()
+        }
       }
     } else if (ev === "muted_state") {
       root.micMuted = Boolean(msg.muted)
