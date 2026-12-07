@@ -46,27 +46,31 @@ const GEMINI4_MODELS = [
     kind: 'model',
     description: 'Fast frontier coding & agentic model (1M context, thinking: low/medium/high/xhigh)',
     defaultThinkingLevel: 'high',
+    supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
   },
   {
     id: 'gemini-4-neon',
     label: '4 Neon',
     kind: 'model',
-    description: 'Frontier intelligence with fast end-to-end completion across engineering & analysis',
+    description: 'Frontier intelligence with fast end-to-end completion (low/medium/high/xhigh)',
     defaultThinkingLevel: 'high',
+    supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
   },
   {
     id: 'gemini-4-carbon',
     label: '4 Carbon',
     kind: 'model',
-    description: 'Strongest reasoning model for architecture, hard debugging, science & security',
-    defaultThinkingLevel: 'high',
+    description: 'Strongest reasoning model for architecture, hard debugging & science (low/medium/high)',
+    defaultThinkingLevel: 'medium',
+    supportedThinkingLevels: ['low', 'medium', 'high'],
   },
   {
     id: 'gemini-4-argon',
     label: '4 Argon',
     kind: 'model',
-    description: 'Efficient Gemini 4 frontier reasoning with lower token spend per turn',
-    defaultThinkingLevel: 'high',
+    description: 'Efficient Gemini 4 frontier reasoning with lower token spend (low/medium/high)',
+    defaultThinkingLevel: 'medium',
+    supportedThinkingLevels: ['low', 'medium', 'high'],
   },
   {
     id: 'deep-research-preview-04-2026',
@@ -74,6 +78,7 @@ const GEMINI4_MODELS = [
     kind: 'agent',
     description: 'Autonomous web search, reading & cited research report agent',
     defaultThinkingLevel: 'auto',
+    supportedThinkingLevels: ['auto'],
   },
   {
     id: 'antigravity-preview-09-2026',
@@ -81,10 +86,21 @@ const GEMINI4_MODELS = [
     kind: 'agent',
     description: 'Managed agent with remote Linux sandbox, code execution & file tools (Gemini 4 Hydrogen)',
     defaultThinkingLevel: 'high',
+    supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
   },
 ];
 
 const DEFAULT_GEMINI4_MODEL = 'gemini-4-hydrogen';
+
+function normalizeAgentThinkingLevel(modelId = DEFAULT_GEMINI4_MODEL, requested = 'high') {
+  const spec = GEMINI4_MODELS.find((m) => m.id === modelId);
+  const allowed = spec?.supportedThinkingLevels || ['low', 'medium', 'high', 'xhigh'];
+  const clean = String(requested || spec?.defaultThinkingLevel || 'high').toLowerCase().trim();
+  if (allowed.includes(clean)) return clean;
+  if (clean === 'xhigh' && !allowed.includes('xhigh')) return 'high';
+  if (clean === 'minimal' || clean === 'off') return allowed.includes('low') ? 'low' : allowed[0];
+  return spec?.defaultThinkingLevel || 'high';
+}
 
 function normalizeLiveModelId(model = '') {
   const clean = String(model || DEFAULT_LIVE_MODEL).trim();
@@ -116,16 +132,20 @@ function liveModelCapabilities(model) {
     is25Live: is25,
     syncOnly: is31,
     asyncOnly: false,
-    supportsThinkingConfig: is31 || is25,
-    thinkingUsesLevel: is31,
-    thinkingMinimalAllowed: is31,
+    supportsThinkingConfig: is4Live || is31 || is25,
+    thinkingUsesLevel: is4Live || is31,
+    thinkingMinimalAllowed: is4Live || is31,
+    supportsOffThinking: is4Live,
+    thinkingLevels: is4Live
+      ? ['off', 'minimal', 'low', 'medium', 'high']
+      : ['minimal', 'low', 'medium', 'high'],
     supportsFunctionScheduling: is4Live || is25,
     supportsAffectiveDialog: is25,
     supportsProactiveAudio: is4Live || is31 || is25,
     supportsProactiveVideo: is4Live || is31,
     proactiveAudioAlwaysOn: is4Live,
     supportsFullSessionClientContent: is4Live || is31,
-    tracksInteractionStatus: false,
+    tracksInteractionStatus: is4Live,
   };
 }
 
@@ -181,6 +201,7 @@ module.exports = {
   GEMINI4_MODELS,
   DEFAULT_GEMINI4_MODEL,
   normalizeLiveModelId,
+  normalizeAgentThinkingLevel,
   detectLiveModelFamily,
   liveModelCapabilities,
   getLiveFallbackChain,

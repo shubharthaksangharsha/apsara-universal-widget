@@ -230,6 +230,7 @@ class ApsaraDaemon:
         self.session_seq = 0
         self.bye_turn_done = threading.Event()
         self.pending_wake_greeting = False
+        self.interaction_in_progress = False
 
     def _set_voice_active_flag(self, active: bool) -> None:
         try:
@@ -490,6 +491,7 @@ class ApsaraDaemon:
         self.session_seq += 1
         self.screen_sharing = False
         self.pending_wake_greeting = False
+        self.interaction_in_progress = False
         self._set_voice_active_flag(False)
         if self.ws:
             self.ws.close()
@@ -581,7 +583,8 @@ class ApsaraDaemon:
                     with self.play_lock:
                         draining = bool(self.play_queue)
                     if not draining and time.monotonic() > self.speaking_until:
-                        emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
+                        status_txt = "Thinking..." if getattr(self, "interaction_in_progress", False) else "Listening..."
+                        emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": status_txt})
 
                 elif mtype == "transcript":
                     emit({"event": "activity", "role": msg.get("role", "assistant"), "badge": "YOU" if msg.get("role") == "user" else "APSARA", "text": msg.get("text", "")})
@@ -590,7 +593,9 @@ class ApsaraDaemon:
                     emit({"event": "activity", "role": "thought", "badge": "THINK", "text": msg.get("text", "")})
 
                 elif mtype == "interaction_status":
-                    emit({"event": "interaction_status", "status": msg.get("status")})
+                    st_val = msg.get("status")
+                    self.interaction_in_progress = (st_val in ("IN_PROGRESS", "THINKING", "PROCESSING"))
+                    emit({"event": "interaction_status", "status": st_val})
 
                 elif mtype in ("agent_started", "agent_update"):
                     emit({"event": "agent_update", "agent": msg.get("agent")})
@@ -776,11 +781,14 @@ class ApsaraDaemon:
             emit({"event": "live_config", "config": res.get("config")})
         elif cmd == "run_agent":
             def _launch():
-                res = http_json("POST", "/api/agents", {
+                payload = {
                     "model": msg.get("model") or "gemini-4-hydrogen",
                     "prompt": msg.get("prompt") or "",
                     "source": "omarchy-qml",
-                })
+                }
+                if msg.get("thinkingLevel"):
+                    payload["thinkingLevel"] = msg["thinkingLevel"]
+                res = http_json("POST", "/api/agents", payload)
                 if res.get("success") and res.get("agent"):
                     emit({"event": "agent_update", "agent": res["agent"]})
                 elif res.get("error"):

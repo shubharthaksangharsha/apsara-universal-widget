@@ -2182,6 +2182,7 @@ async function executeTool(functionName, args) {
           model: args.model || 'gemini-4-hydrogen',
           prompt: args.prompt,
           thinkingLevel: args.thinkingLevel || 'high',
+          thinkingSummaries: args.thinkingSummaries || 'auto',
           source: 'live-tool',
         });
         return {

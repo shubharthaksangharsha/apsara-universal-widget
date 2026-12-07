@@ -19,6 +19,7 @@ const { GoogleGenAI } = require('@google/genai');
 const {
   GEMINI4_MODELS,
   DEFAULT_GEMINI4_MODEL,
+  normalizeAgentThinkingLevel,
   resolveGeminiApiKey,
 } = require('./models');
 
@@ -113,6 +114,7 @@ function buildCreateParams({
   prompt,
   systemInstruction,
   thinkingLevel,
+  thinkingSummaries = 'auto',
   previousInteractionId,
   background = true,
   stream = true,
@@ -132,7 +134,7 @@ function buildCreateParams({
     if (modelSpec.id.includes('deep-research')) {
       base.agent_config = {
         type: 'deep-research',
-        thinking_summaries: 'auto',
+        thinking_summaries: thinkingSummaries === 'none' ? 'none' : 'auto',
       };
     } else if (modelSpec.id.includes('antigravity')) {
       base.environment = 'remote';
@@ -148,10 +150,11 @@ function buildCreateParams({
   if (systemInstruction) {
     base.system_instruction = systemInstruction;
   }
-  const level = thinkingLevel || modelSpec.defaultThinkingLevel || 'high';
-  if (['low', 'medium', 'high', 'xhigh'].includes(level)) {
-    base.generation_config = { thinking_level: level };
-  }
+  const level = normalizeAgentThinkingLevel(modelSpec.id, thinkingLevel);
+  base.generation_config = {
+    thinking_level: level,
+    ...(thinkingSummaries === 'auto' ? { thinking_summaries: 'auto' } : {}),
+  };
   return base;
 }
 
@@ -201,6 +204,7 @@ function publicTaskSummary(task) {
     prompt: task.prompt,
     status: task.status,
     source: task.source || 'ui',
+    thinkingLevel: task.thinkingLevel || null,
     thoughtSummary: task.thoughtSummary || '',
     outputText: task.outputText || '',
     error: task.error || null,
@@ -375,6 +379,7 @@ async function runBackgroundAgent({
   prompt,
   systemInstruction,
   thinkingLevel,
+  thinkingSummaries = 'auto',
   previousInteractionId,
   source = 'ui',
   onUpdate,
@@ -385,6 +390,9 @@ async function runBackgroundAgent({
 
   const ai = getGenAIClient();
   const modelSpec = resolveModelSpec(model);
+  const resolvedThinking = modelSpec.kind === 'agent'
+    ? (modelSpec.defaultThinkingLevel || 'auto')
+    : normalizeAgentThinkingLevel(modelSpec.id, thinkingLevel);
   const localId = `agt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
   const task = {
@@ -396,6 +404,7 @@ async function runBackgroundAgent({
     prompt: String(prompt).trim(),
     status: 'queued',
     source,
+    thinkingLevel: resolvedThinking,
     thoughtSummary: '',
     outputText: '',
     error: null,
@@ -418,7 +427,8 @@ async function runBackgroundAgent({
         modelSpec,
         prompt: task.prompt,
         systemInstruction,
-        thinkingLevel,
+        thinkingLevel: resolvedThinking,
+        thinkingSummaries,
         previousInteractionId,
         background: true,
         stream: true,
@@ -438,7 +448,8 @@ async function runBackgroundAgent({
           modelSpec,
           prompt: task.prompt,
           systemInstruction,
-          thinkingLevel,
+          thinkingLevel: resolvedThinking,
+          thinkingSummaries,
           previousInteractionId,
           background: true,
           stream: false,
@@ -480,6 +491,7 @@ async function askGemini4({
   prompt,
   systemInstruction,
   thinkingLevel = 'medium',
+  thinkingSummaries = 'auto',
   previousInteractionId,
 }) {
   if (!prompt || !String(prompt).trim()) {
@@ -492,6 +504,7 @@ async function askGemini4({
     prompt: String(prompt).trim(),
     systemInstruction,
     thinkingLevel,
+    thinkingSummaries,
     previousInteractionId,
     background: false,
     stream: false,

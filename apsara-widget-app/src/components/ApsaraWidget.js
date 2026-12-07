@@ -58,6 +58,7 @@ const ApsaraWidget = () => {
     activeModel: null,
     voice: 'Aoede',
     thinkingLevel: 'medium',
+    agentThinkingLevel: 'high',
     includeThoughts: true,
     vadMode: 'auto',
     startSensitivity: 'HIGH',
@@ -2034,7 +2035,12 @@ const ApsaraWidget = () => {
       const res = await fetch(`${BACKEND_HTTP_URL}/api/agents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: selectedAgentModel, prompt, source: 'ui' }),
+        body: JSON.stringify({
+          model: selectedAgentModel,
+          prompt,
+          thinkingLevel: liveConfig.agentThinkingLevel || 'high',
+          source: 'ui',
+        }),
       });
       const data = await res.json();
       if (data.success && data.agent) {
@@ -2569,12 +2575,13 @@ const ApsaraWidget = () => {
 
                   <div className="setting-row-2col">
                     <div className="setting-group">
-                      <label className="setting-label">Thinking</label>
+                      <label className="setting-label">Live Thinking</label>
                       <select
                         className="setting-select"
                         value={liveConfig.thinkingLevel || 'medium'}
                         onChange={(e) => handleUpdateLiveConfig({ thinkingLevel: e.target.value }, true)}
                       >
+                        <option value="off">Off (Instant)</option>
                         <option value="minimal">Minimal</option>
                         <option value="low">Low</option>
                         <option value="medium">Medium</option>
@@ -2631,6 +2638,14 @@ const ApsaraWidget = () => {
                         title="Let Apsara ignore background chatter and respond only when spoken to or on proactive video events"
                       >
                         Proactive Audio: {liveConfig.proactiveAudio !== false ? 'ON' : 'OFF'}
+                      </button>
+                      <button
+                        type="button"
+                        className={`choice-chip ${liveConfig.includeThoughts !== false ? 'active' : ''}`}
+                        onClick={() => handleUpdateLiveConfig({ includeThoughts: liveConfig.includeThoughts === false }, true)}
+                        title="Enable thinking summary streams for Gemini 4 Live and Gemini 4 Agents"
+                      >
+                        Thoughts: {liveConfig.includeThoughts !== false ? 'ON' : 'OFF'}
                       </button>
                     </div>
                   </div>
@@ -2721,6 +2736,17 @@ const ApsaraWidget = () => {
                           {m.label}
                         </option>
                       ))}
+                    </select>
+                    <select
+                      className="setting-select"
+                      value={liveConfig.agentThinkingLevel || 'high'}
+                      onChange={(e) => handleUpdateLiveConfig({ agentThinkingLevel: e.target.value }, false)}
+                      title="Gemini 4 Agent Thinking Depth (Carbon/Argon clamp xhigh -> high)"
+                    >
+                      <option value="low">Think: Low</option>
+                      <option value="medium">Think: Medium</option>
+                      <option value="high">Think: High</option>
+                      <option value="xhigh">Think: XHigh</option>
                     </select>
                     <input
                       type="text"

@@ -42,6 +42,8 @@ Item {
   property string configuredVoice: "Aoede"
   property string vadMode: "auto"
   property string thinkingLevel: "medium"
+  property string agentThinkingLevel: "high"
+  property bool includeThoughts: true
   property bool proactiveAudio: true
   property bool proactiveVideo: true
   property bool wakewordEnabled: true
@@ -227,6 +229,8 @@ Item {
           root.configuredVoice = msg.live.config.voice || root.configuredVoice
           root.vadMode = msg.live.config.vadMode || root.vadMode
           root.thinkingLevel = msg.live.config.thinkingLevel || root.thinkingLevel
+          root.agentThinkingLevel = msg.live.config.agentThinkingLevel || root.agentThinkingLevel
+          if (msg.live.config.includeThoughts !== undefined) root.includeThoughts = Boolean(msg.live.config.includeThoughts)
           if (msg.live.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.live.config.proactiveAudio)
           if (msg.live.config.proactiveVideo !== undefined) root.proactiveVideo = Boolean(msg.live.config.proactiveVideo)
         }
@@ -282,11 +286,13 @@ Item {
       root.configuredVoice = msg.config.voice || root.configuredVoice
       root.vadMode = msg.config.vadMode || root.vadMode
       root.thinkingLevel = msg.config.thinkingLevel || root.thinkingLevel
+      root.agentThinkingLevel = msg.config.agentThinkingLevel || root.agentThinkingLevel
+      if (msg.config.includeThoughts !== undefined) root.includeThoughts = Boolean(msg.config.includeThoughts)
       if (msg.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.config.proactiveAudio)
       if (msg.config.proactiveVideo !== undefined) root.proactiveVideo = Boolean(msg.config.proactiveVideo)
       if (msg.config.activeModel) root.activeModel = msg.config.activeModel
     } else if (ev === "interaction_status") {
-      root.thinkingActive = (msg.status === "THINKING" || msg.status === "PROCESSING")
+      root.thinkingActive = (msg.status === "IN_PROGRESS" || msg.status === "THINKING" || msg.status === "PROCESSING")
     } else if (ev === "turn_complete" || ev === "interrupted") {
       root.finishStreamingTurn()
     } else if (ev === "activity") {
@@ -610,6 +616,76 @@ Item {
               }
 
               Text {
+                text: "LIVE THINKING (GEMINI 4 LIVE)"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+                color: Commons.Color.muted
+              }
+
+              RowLayout {
+                width: parent.width
+                spacing: Commons.Style.space(5)
+                Repeater {
+                  model: [
+                    { key: "off", label: "Off" },
+                    { key: "minimal", label: "Min" },
+                    { key: "low", label: "Low" },
+                    { key: "medium", label: "Med" },
+                    { key: "high", label: "High" }
+                  ]
+                  delegate: Rectangle {
+                    Layout.fillWidth: true
+                    height: Commons.Style.space(26)
+                    radius: Math.max(4, root.panelRadius - 4)
+                    color: root.thinkingLevel === modelData.key ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                    Text {
+                      anchors.centerIn: parent
+                      text: modelData.label
+                      textFormat: Text.PlainText
+                      font.family: Commons.Style.font.family
+                      font.pixelSize: Commons.Style.font.caption
+                      color: root.thinkingLevel === modelData.key ? Commons.Color.background : root.surfaceText
+                    }
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        root.thinkingLevel = modelData.key
+                        root.sendCtl({ cmd: "set_live_config", config: { thinkingLevel: modelData.key } })
+                      }
+                    }
+                  }
+                }
+                Rectangle {
+                  width: Commons.Style.space(76)
+                  height: Commons.Style.space(26)
+                  radius: Math.max(4, root.panelRadius - 4)
+                  color: root.includeThoughts ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.06)
+                  border.width: 1
+                  border.color: root.includeThoughts ? Commons.Color.accent : root.surfaceBorder
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.includeThoughts ? "Thoughts" : "NoThk"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    color: root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      var nextVal = !root.includeThoughts
+                      root.includeThoughts = nextVal
+                      root.sendCtl({ cmd: "set_live_config", config: { includeThoughts: nextVal } })
+                    }
+                  }
+                }
+              }
+
+              Text {
                 text: "PROACTIVE VISION & AUDIO"
                 textFormat: Text.PlainText
                 font.family: Commons.Style.font.family
@@ -899,6 +975,46 @@ Item {
 
             RowLayout {
               Layout.fillWidth: true
+              spacing: Commons.Style.space(5)
+              Text {
+                text: "Think:"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+                color: Commons.Color.muted
+              }
+              Repeater {
+                model: ["low", "medium", "high", "xhigh"]
+                delegate: Rectangle {
+                  Layout.fillWidth: true
+                  height: Commons.Style.space(22)
+                  radius: 10
+                  readonly property bool isCapped: modelData === "xhigh" && (root.selectedAgentModel === "gemini-4-carbon" || root.selectedAgentModel === "gemini-4-argon")
+                  color: root.agentThinkingLevel === modelData ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                  opacity: isCapped ? 0.45 : 1.0
+                  Text {
+                    anchors.centerIn: parent
+                    text: modelData.toUpperCase()
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    color: root.agentThinkingLevel === modelData ? Commons.Color.background : root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      root.agentThinkingLevel = modelData
+                      root.sendCtl({ cmd: "set_live_config", config: { agentThinkingLevel: modelData }, reconnect: false })
+                    }
+                  }
+                }
+              }
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
               spacing: Commons.Style.space(6)
               TextField {
                 id: agentPromptField
@@ -925,7 +1041,12 @@ Item {
                   var p = agentPromptField.text.trim()
                   if (!p) return
                   agentPromptField.text = ""
-                  root.sendCtl({ cmd: "run_agent", model: root.selectedAgentModel, prompt: p })
+                  root.sendCtl({
+                    cmd: "run_agent",
+                    model: root.selectedAgentModel,
+                    prompt: p,
+                    thinkingLevel: root.agentThinkingLevel
+                  })
                 }
                 Text {
                   anchors.centerIn: parent

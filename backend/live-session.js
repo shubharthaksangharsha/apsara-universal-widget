@@ -59,7 +59,7 @@ const DEFAULT_SYSTEM_INSTRUCTION = [
 /**
  * Normalize function tool declarations to match the target Live model family's constraints.
  */
-function prepareToolsForModel(rawTools = [], caps) {
+function prepareToolsForModel(rawTools = [], caps, { asyncOnly = false } = {}) {
   if (!Array.isArray(rawTools) || rawTools.length === 0) return [];
 
   return rawTools.map((tool) => {
@@ -76,12 +76,12 @@ function prepareToolsForModel(rawTools = [], caps) {
         return cloned;
       }
 
-      if (caps.asyncOnly) {
+      if (caps.asyncOnly || asyncOnly) {
         cloned.behavior = Behavior.NON_BLOCKING;
         return cloned;
       }
 
-      // Gemini 4 Live: preserve BLOCKING or NON_BLOCKING cleanly
+      // Gemini 4 Live (low-latency / off mode): preserve BLOCKING or NON_BLOCKING cleanly
       if (cloned.behavior === 'NON_BLOCKING') {
         cloned.behavior = Behavior.NON_BLOCKING;
       } else if (cloned.behavior === 'BLOCKING') {
@@ -181,6 +181,7 @@ class LiveSessionManager {
       voice: initialConfig.voice || 'Aoede',
       modality: initialConfig.modality || 'AUDIO',
       thinkingLevel: initialConfig.thinkingLevel || 'medium',
+      agentThinkingLevel: initialConfig.agentThinkingLevel || 'high',
       includeThoughts: initialConfig.includeThoughts !== false,
       vadMode: initialConfig.vadMode || 'auto', // 'auto' | 'manual'
       startSensitivity: initialConfig.startSensitivity || 'LOW',
@@ -204,6 +205,7 @@ class LiveSessionManager {
     this.setupCompleted = false;
     this.cancelledCallIds = new Set();
     this.declBehaviorMap = new Map(); // fnName -> 'BLOCKING' | 'NON_BLOCKING'
+    this.sessionAllowsScheduling = false;
     this.goAwayTimer = null;
     this.inputTranscriptBuf = '';
     this.outputTranscriptBuf = '';
@@ -226,6 +228,7 @@ class LiveSessionManager {
       'voice',
       'modality',
       'thinkingLevel',
+      'agentThinkingLevel',
       'includeThoughts',
       'vadMode',
       'startSensitivity',
@@ -253,11 +256,25 @@ class LiveSessionManager {
   }
 
   _buildConnectConfig(modelId, caps, { allowSearchGrounding = true, allowProactivity = true } = {}) {
+    const allowedThinkingLevels = caps.thinkingLevels || ['minimal', 'low', 'medium', 'high'];
+    let level = String(this.config.thinkingLevel || 'medium').toLowerCase();
+    if (level === 'xhigh') level = 'high';
+    if (!caps.supportsOffThinking && level === 'off') level = 'minimal';
+    if (!caps.thinkingMinimalAllowed && level === 'minimal') level = 'low';
+    if (!allowedThinkingLevels.includes(level)) level = 'medium';
+
+    const requiresAsyncOnly = Boolean(
+      caps.asyncOnly || (caps.is4Live && ['low', 'medium', 'high'].includes(level))
+    );
+    this.sessionAllowsScheduling = Boolean(
+      (caps.is4Live && level === 'off') || caps.is25Live
+    );
+
     const rawTools = typeof this.getTools === 'function' ? this.getTools() : [];
     const filteredTools = allowSearchGrounding
       ? rawTools
       : rawTools.filter((t) => !(t && t.googleSearch && !t.functionDeclarations));
-    const preparedTools = prepareToolsForModel(filteredTools, caps);
+    const preparedTools = prepareToolsForModel(filteredTools, caps, { asyncOnly: requiresAsyncOnly });
 
     this.declBehaviorMap.clear();
     for (const t of preparedTools) {
@@ -341,15 +358,9 @@ class LiveSessionManager {
       };
     }
 
-    // Thinking config ONLY on models that accept thinkingLevel (3.1 Live)
-    if (caps.supportsThinkingConfig) {
-      let level = String(this.config.thinkingLevel || 'medium').toLowerCase();
-      if (!caps.thinkingMinimalAllowed && level === 'minimal') {
-        level = 'low';
-      }
-      if (!['minimal', 'low', 'medium', 'high'].includes(level)) {
-        level = 'medium';
-      }
+    // Thinking config: `off` omits thinkingConfig for pure low-latency dialogue (`BLOCKING` + scheduling allowed).
+    // `minimal|low|medium|high` configures Gemini Live reasoning (`low|medium|high` uses NON_BLOCKING async tools).
+    if (caps.supportsThinkingConfig && level !== 'off') {
       cfg.thinkingConfig = {
         thinkingLevel: level,
         includeThoughts: Boolean(this.config.includeThoughts),
@@ -663,11 +674,11 @@ class LiveSessionManager {
     }
 
     const sc = message.serverContent;
-    if (!sc) return;
-
-    if (sc.interactionStatus) {
-      this.emit({ type: 'interaction_status', status: sc.interactionStatus });
+    const interactionStatus = message.interactionStatus || sc?.interactionStatus;
+    if (interactionStatus) {
+      this.emit({ type: 'interaction_status', status: interactionStatus });
     }
+    if (!sc) return;
 
     if (sc.inputTranscription?.text) {
       this._suppressOldAudioUntil = 0;
@@ -732,73 +743,77 @@ class LiveSessionManager {
   }
 
   async _handleFunctionCalls(calls) {
-    for (const call of calls) {
-      const fnName = call.name;
-      const fnArgs = call.args || {};
+    if (!Array.isArray(calls) || calls.length === 0) return;
+    await Promise.allSettled(calls.map((call) => this._executeSingleFunctionCall(call)));
+  }
 
-      if (this.cancelledCallIds.has(call.id)) {
-        this.cancelledCallIds.delete(call.id);
-        continue;
-      }
+  async _executeSingleFunctionCall(call) {
+    const fnName = call.name;
+    const fnArgs = call.args || {};
 
-      this.emit({
-        type: 'tool_call',
-        id: call.id,
-        name: fnName,
-        args: fnArgs,
-        status: 'executing',
+    if (this.cancelledCallIds.has(call.id)) {
+      this.cancelledCallIds.delete(call.id);
+      return;
+    }
+
+    this.emit({
+      type: 'tool_call',
+      id: call.id,
+      name: fnName,
+      args: fnArgs,
+      status: 'executing',
+    });
+
+    let outcome;
+    try {
+      outcome = await this.executeTool(fnName, fnArgs, call);
+    } catch (err) {
+      outcome = { result: { error: err.message } };
+    }
+
+    if (this.cancelledCallIds.has(call.id)) {
+      this.cancelledCallIds.delete(call.id);
+      return;
+    }
+
+    const rawResult = outcome && outcome.result !== undefined ? outcome.result : outcome;
+    const isNonBlocking = this.declBehaviorMap.get(fnName) === Behavior.NON_BLOCKING;
+
+    this.emit({
+      type: 'tool_result',
+      id: call.id,
+      name: fnName,
+      result: rawResult,
+    });
+
+    if (!this.session) return;
+
+    const responsePayload =
+      rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult)
+        ? { ...rawResult }
+        : { value: rawResult };
+
+    const fnResponse = {
+      id: call.id,
+      name: fnName,
+      response: responsePayload,
+    };
+
+    // Only attach top-level FunctionResponse.scheduling on modes/models that accept it
+    if (this.sessionAllowsScheduling && isNonBlocking) {
+      const schedName = outcome?.scheduling || this.config.defaultScheduling || 'WHEN_IDLE';
+      fnResponse.scheduling = SCHEDULING_MAP[schedName] || FunctionResponseScheduling.WHEN_IDLE;
+    }
+
+    try {
+      this.session.sendToolResponse({
+        functionResponses: [fnResponse],
       });
-
-      let outcome;
-      try {
-        outcome = await this.executeTool(fnName, fnArgs, call);
-      } catch (err) {
-        outcome = { result: { error: err.message } };
-      }
-
-      if (this.cancelledCallIds.has(call.id)) {
-        this.cancelledCallIds.delete(call.id);
-        continue;
-      }
-
-      const rawResult = outcome && outcome.result !== undefined ? outcome.result : outcome;
-      const isNonBlocking = this.declBehaviorMap.get(fnName) === Behavior.NON_BLOCKING;
-
+    } catch (sendErr) {
       this.emit({
-        type: 'tool_result',
-        id: call.id,
-        name: fnName,
-        result: rawResult,
+        type: 'error',
+        message: `Failed sending tool response for ${fnName}: ${sendErr.message}`,
       });
-
-      if (!this.session) continue;
-
-      const responsePayload =
-        rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult)
-          ? { ...rawResult }
-          : { value: rawResult };
-
-      if (this.activeCaps.supportsFunctionScheduling && isNonBlocking) {
-        const schedName = outcome?.scheduling || this.config.defaultScheduling || 'WHEN_IDLE';
-        responsePayload.scheduling = SCHEDULING_MAP[schedName] || FunctionResponseScheduling.WHEN_IDLE;
-      }
-
-      try {
-        this.session.sendToolResponse({
-          functionResponses: [
-            {
-              id: call.id,
-              name: fnName,
-              response: responsePayload,
-            },
-          ],
-        });
-      } catch (sendErr) {
-        this.emit({
-          type: 'error',
-          message: `Failed sending tool response for ${fnName}: ${sendErr.message}`,
-        });
-      }
     }
   }
 

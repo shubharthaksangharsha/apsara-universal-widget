@@ -64,6 +64,7 @@ let serverLiveConfig = {
   voice: process.env.GEMINI_LIVE_VOICE || 'Aoede',
   modality: 'AUDIO',
   thinkingLevel: 'medium',
+  agentThinkingLevel: 'high',
   includeThoughts: true,
   vadMode: 'auto',
   startSensitivity: 'LOW',
@@ -600,7 +601,15 @@ wss.on('connection', (clientWs) => {
   };
 
   const executeTrackedTool = async (fnName, fnArgs) => {
-    const result = await executeTool(fnName, fnArgs);
+    const effectiveArgs =
+      fnName === 'delegate_gemini4_agent'
+        ? {
+            thinkingLevel: serverLiveConfig.agentThinkingLevel || 'high',
+            thinkingSummaries: serverLiveConfig.includeThoughts === false ? 'none' : 'auto',
+            ...(fnArgs || {}),
+          }
+        : fnArgs;
+    const result = await executeTool(fnName, effectiveArgs);
 
     if (fnName === 'generate_image' && result.success && result.base64Image) {
       safeSend({
@@ -724,7 +733,8 @@ wss.on('connection', (clientWs) => {
           const updated = manager.updateConfig(patch);
           saveServerLiveConfig(patch);
           safeSend({ type: 'live_config', config: updated });
-          if (message.reconnect !== false) {
+          const requiresReconnect = Object.keys(patch).some((k) => k !== 'agentThinkingLevel');
+          if (message.reconnect !== false && requiresReconnect) {
             manager.disconnect();
             manager.systemInstruction = SYSTEM_PROMPT;
             await manager.connect();
@@ -949,11 +959,12 @@ app.get('/api/agents', (req, res) => {
 
 app.post('/api/agents', async (req, res) => {
   try {
-    const { model, prompt, thinkingLevel, systemInstruction, previousInteractionId, source } = req.body || {};
+    const { model, prompt, thinkingLevel, thinkingSummaries, systemInstruction, previousInteractionId, source } = req.body || {};
     const task = await runBackgroundAgent({
       model,
       prompt,
-      thinkingLevel,
+      thinkingLevel: thinkingLevel || serverLiveConfig.agentThinkingLevel || 'high',
+      thinkingSummaries: thinkingSummaries || (serverLiveConfig.includeThoughts === false ? 'none' : 'auto'),
       systemInstruction,
       previousInteractionId,
       source: source || 'api',
@@ -989,11 +1000,12 @@ app.delete('/api/agents/finished', (req, res) => {
 
 app.post('/api/ask', async (req, res) => {
   try {
-    const { model, prompt, thinkingLevel, systemInstruction, previousInteractionId } = req.body || {};
+    const { model, prompt, thinkingLevel, thinkingSummaries, systemInstruction, previousInteractionId } = req.body || {};
     const result = await askGemini4({
       model,
       prompt,
-      thinkingLevel,
+      thinkingLevel: thinkingLevel || serverLiveConfig.agentThinkingLevel || 'medium',
+      thinkingSummaries: thinkingSummaries || (serverLiveConfig.includeThoughts === false ? 'none' : 'auto'),
       systemInstruction,
       previousInteractionId,
     });
