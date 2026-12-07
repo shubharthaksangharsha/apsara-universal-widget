@@ -1140,6 +1140,26 @@ body.screen-sharing-active::before {
     color: #cbd5e1;
 }
 
+.activity-turn.role-thought .activity-turn-badge {
+    background: rgba(250, 204, 21, 0.22);
+    color: #fde047;
+}
+
+.activity-turn.role-thought .activity-turn-text {
+    color: #fef08a;
+    font-style: italic;
+}
+
+.activity-thinking-chip {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(250, 204, 21, 0.18);
+    color: #fde047;
+}
+
 .activity-turn-text {
     white-space: pre-wrap;
     word-break: break-word;

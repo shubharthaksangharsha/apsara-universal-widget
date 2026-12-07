@@ -79,6 +79,8 @@ Item {
   property bool streamActive: false
   property string openTurnRole: ""
   property bool _programmaticScroll: false
+  property var _agentThoughtLen: ({})
+  property var _agentTerminalShown: ({})
   property string selectedAgentModel: "gemini-4-hydrogen"
 
   readonly property int runningAgentCount: {
@@ -149,16 +151,16 @@ Item {
     root.activityText = clean
     root.showTranscriptCard = true
 
-    var streamable = (role === "user" || role === "assistant")
+    var streamable = (role === "user" || role === "assistant" || role === "thought")
     if (streamable && transcriptModel.count > 0 && root.openTurnRole === role) {
       var idx = transcriptModel.count - 1
       var last = transcriptModel.get(idx)
       if (last && last.role === role) {
         transcriptModel.setProperty(idx, "entryText", clean)
         if (badge) transcriptModel.setProperty(idx, "badge", String(badge))
-        transcriptModel.setProperty(idx, "streaming", role === "assistant")
+        transcriptModel.setProperty(idx, "streaming", role === "assistant" || role === "thought")
       } else {
-        transcriptModel.append({ role: String(role), badge: String(badge || ""), entryText: clean, streaming: role === "assistant" })
+        transcriptModel.append({ role: String(role), badge: String(badge || ""), entryText: clean, streaming: (role === "assistant" || role === "thought") })
       }
     } else {
       if (transcriptModel.count > 0) {
@@ -168,7 +170,7 @@ Item {
         role: String(role || "assistant"),
         badge: String(badge || ""),
         entryText: clean,
-        streaming: (role === "assistant")
+        streaming: (role === "assistant" || role === "thought")
       })
       if (transcriptModel.count > 18) {
         transcriptModel.remove(0)
@@ -176,7 +178,7 @@ Item {
       root.openTurnRole = streamable ? String(role) : ""
     }
 
-    root.streamActive = (role === "assistant")
+    root.streamActive = (role === "assistant" || role === "thought")
     if (root.transcriptPinned) {
       Qt.callLater(root.scrollTranscriptToBottom)
     }
@@ -293,12 +295,29 @@ Item {
       if (msg.config.activeModel) root.activeModel = msg.config.activeModel
     } else if (ev === "interaction_status") {
       root.thinkingActive = (msg.status === "IN_PROGRESS" || msg.status === "THINKING" || msg.status === "PROCESSING")
+      if (root.thinkingActive) {
+        root.statusText = "Thinking..."
+      } else if (msg.status === "IDLE" && root.voiceConnected && !root.voiceSpeaking) {
+        root.statusText = "Listening..."
+      }
     } else if (ev === "turn_complete" || ev === "interrupted") {
       root.finishStreamingTurn()
+      if (ev === "interrupted") root.thinkingActive = false
     } else if (ev === "activity") {
+      if ((msg.role || "") === "thought" && !root.includeThoughts) return
       root.pushTranscriptEvent(msg.role || "assistant", msg.badge || "", msg.text || "")
     } else if (ev === "agents_snapshot" && msg.agents) {
       root.agentsList = msg.agents
+      for (var k = 0; k < msg.agents.length; k++) {
+        var ag = msg.agents[k]
+        if (ag && (ag.status === "in_progress" || ag.status === "completed") && root.includeThoughts && ag.thoughtSummary) {
+          var prevL = root._agentThoughtLen[ag.id] || 0
+          if (ag.thoughtSummary.length > prevL) {
+            root._agentThoughtLen[ag.id] = ag.thoughtSummary.length
+            root.pushTranscriptEvent("thought", "THINK", "[" + (ag.modelLabel || ag.model) + "] " + ag.thoughtSummary)
+          }
+        }
+      }
     } else if (ev === "agent_update" && msg.agent) {
       var updated = msg.agent
       var copy = root.agentsList.slice()
@@ -312,7 +331,15 @@ Item {
       if (foundIdx >= 0) copy[foundIdx] = updated
       else copy.unshift(updated)
       root.agentsList = copy.slice(0, 30)
-      if (updated.status === "completed" || updated.status === "failed") {
+      if (root.includeThoughts && updated.thoughtSummary) {
+        var prevLen = root._agentThoughtLen[updated.id] || 0
+        if (updated.thoughtSummary.length > prevLen) {
+          root._agentThoughtLen[updated.id] = updated.thoughtSummary.length
+          root.pushTranscriptEvent("thought", "THINK", "[" + (updated.modelLabel || updated.model) + "] " + updated.thoughtSummary)
+        }
+      }
+      if ((updated.status === "completed" || updated.status === "failed") && !root._agentTerminalShown[updated.id]) {
+        root._agentTerminalShown[updated.id] = true
         root.pushTranscriptEvent("agent", String(updated.status).toUpperCase(), (updated.modelLabel || updated.model) + ": " + String(updated.prompt || ""))
       }
     } else if (ev === "tools_updated" && msg.tools) {
@@ -1249,6 +1276,24 @@ Item {
             }
 
             Rectangle {
+              visible: root.thinkingActive
+              height: 18
+              width: thkTagLbl.implicitWidth + 10
+              radius: 9
+              color: Qt.rgba(250 / 255, 204 / 255, 21 / 255, 0.20)
+              Text {
+                id: thkTagLbl
+                anchors.centerIn: parent
+                text: "THINKING"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: 9
+                font.bold: true
+                color: "#fde047"
+              }
+            }
+
+            Rectangle {
               visible: root.screenSharing && root.proactiveVideo
               height: 18
               width: proTagLbl.implicitWidth + 10
@@ -1435,9 +1480,11 @@ Item {
                     anchors.topMargin: 2
                     color: turnRow.role === "user"
                       ? Qt.rgba(148 / 255, 163 / 255, 184 / 255, 0.22)
-                      : turnRow.role === "error"
-                        ? Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.25)
-                        : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
+                      : turnRow.role === "thought"
+                        ? Qt.rgba(250 / 255, 204 / 255, 21 / 255, 0.22)
+                        : turnRow.role === "error"
+                          ? Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.25)
+                          : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
                     Text {
                       id: turnBadgeLbl
                       anchors.centerIn: parent
@@ -1446,7 +1493,11 @@ Item {
                       font.family: Commons.Style.font.family
                       font.pixelSize: 9
                       font.bold: true
-                      color: turnRow.role === "user" ? Commons.Color.muted : (turnRow.role === "error" ? "#fca5a5" : Commons.Color.accent)
+                      color: turnRow.role === "user"
+                        ? Commons.Color.muted
+                        : turnRow.role === "thought"
+                          ? "#fde047"
+                          : (turnRow.role === "error" ? "#fca5a5" : Commons.Color.accent)
                     }
                   }
 
@@ -1456,7 +1507,12 @@ Item {
                     textFormat: Text.PlainText
                     font.family: Commons.Style.font.family
                     font.pixelSize: Commons.Style.font.bodySmall
-                    color: turnRow.role === "user" ? Commons.Color.muted : root.surfaceText
+                    font.italic: turnRow.role === "thought"
+                    color: turnRow.role === "user"
+                      ? Commons.Color.muted
+                      : turnRow.role === "thought"
+                        ? "#fef08a"
+                        : root.surfaceText
                     wrapMode: Text.WordWrap
                   }
                 }

@@ -209,6 +209,7 @@ class LiveSessionManager {
     this.goAwayTimer = null;
     this.inputTranscriptBuf = '';
     this.outputTranscriptBuf = '';
+    this.thoughtBuf = '';
     this._suppressOldAudioUntil = 0;
   }
 
@@ -699,6 +700,7 @@ class LiveSessionManager {
 
     if (sc.outputTranscription?.text) {
       this.inputTranscriptBuf = '';
+      this.thoughtBuf = '';
       const chunk = String(sc.outputTranscription.text);
       if (this.outputTranscriptBuf && chunk.startsWith(this.outputTranscriptBuf)) {
         this.outputTranscriptBuf = chunk;
@@ -716,13 +718,24 @@ class LiveSessionManager {
     if (sc.interrupted) {
       this._suppressOldAudioUntil = 0;
       this.outputTranscriptBuf = '';
+      this.thoughtBuf = '';
       this.emit({ type: 'interrupted', source: 'server' });
     }
 
     if (sc.modelTurn?.parts) {
       for (const part of sc.modelTurn.parts) {
         if (part.thought && part.text) {
-          this.emit({ type: 'thought', text: part.text });
+          const tChunk = String(part.text);
+          if (this.thoughtBuf && tChunk.startsWith(this.thoughtBuf)) {
+            this.thoughtBuf = tChunk;
+          } else {
+            this.thoughtBuf += tChunk;
+          }
+          this.emit({
+            type: 'thought',
+            text: this.thoughtBuf.replace(/\s+/g, ' ').trim(),
+            delta: tChunk,
+          });
         } else if (part.inlineData?.data && String(part.inlineData.mimeType || '').startsWith('audio/')) {
           if (Date.now() < this._suppressOldAudioUntil) {
             continue;
@@ -738,6 +751,7 @@ class LiveSessionManager {
       this._suppressOldAudioUntil = 0;
       const finalText = this.outputTranscriptBuf.replace(/\s+/g, ' ').trim();
       this.outputTranscriptBuf = '';
+      this.thoughtBuf = '';
       this.emit({ type: 'turn_complete', finalText });
     }
   }

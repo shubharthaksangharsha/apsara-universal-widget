@@ -231,6 +231,18 @@ class ApsaraDaemon:
         self.bye_turn_done = threading.Event()
         self.pending_wake_greeting = False
         self.interaction_in_progress = False
+        self._agent_sig: dict[str, tuple] = {}
+
+    @staticmethod
+    def _agent_signature(ag: dict | None) -> tuple:
+        if not isinstance(ag, dict):
+            return ()
+        return (
+            ag.get("status"),
+            len(ag.get("thoughtSummary") or ""),
+            len(ag.get("outputText") or ""),
+            ag.get("error") or "",
+        )
 
     def _set_voice_active_flag(self, active: bool) -> None:
         try:
@@ -492,6 +504,18 @@ class ApsaraDaemon:
         self.screen_sharing = False
         self.pending_wake_greeting = False
         self.interaction_in_progress = False
+        self._agent_sig: dict[str, tuple] = {}
+
+    @staticmethod
+    def _agent_signature(ag: dict | None) -> tuple:
+        if not isinstance(ag, dict):
+            return ()
+        return (
+            ag.get("status"),
+            len(ag.get("thoughtSummary") or ""),
+            len(ag.get("outputText") or ""),
+            ag.get("error") or "",
+        )
         self._set_voice_active_flag(False)
         if self.ws:
             self.ws.close()
@@ -598,7 +622,10 @@ class ApsaraDaemon:
                     emit({"event": "interaction_status", "status": st_val})
 
                 elif mtype in ("agent_started", "agent_update"):
-                    emit({"event": "agent_update", "agent": msg.get("agent")})
+                    ag = msg.get("agent")
+                    if isinstance(ag, dict) and ag.get("id"):
+                        self._agent_sig[ag["id"]] = self._agent_signature(ag)
+                    emit({"event": "agent_update", "agent": ag})
 
                 elif mtype == "omarchy_theme":
                     emit({"event": "omarchy_theme", "theme": msg.get("theme")})
@@ -723,12 +750,16 @@ class ApsaraDaemon:
         agents = http_json("GET", "/api/agents")
         tools = http_json("GET", "/api/tools")
         wakeword = http_json("GET", "/api/wakeword")
+        agents_list = agents.get("agents", []) if agents.get("success") else []
+        for ag in agents_list:
+            if isinstance(ag, dict) and ag.get("id"):
+                self._agent_sig[ag["id"]] = self._agent_signature(ag)
         emit({
             "event": "snapshot",
             "backendOnline": health.get("status") == "ok",
             "health": health,
             "live": live if live.get("success") else None,
-            "agents": agents.get("agents", []) if agents.get("success") else [],
+            "agents": agents_list,
             "tools": tools.get("tools", []) if tools.get("success") else [],
             "wakeword": wakeword if wakeword.get("success") else None,
         })
@@ -790,7 +821,10 @@ class ApsaraDaemon:
                     payload["thinkingLevel"] = msg["thinkingLevel"]
                 res = http_json("POST", "/api/agents", payload)
                 if res.get("success") and res.get("agent"):
-                    emit({"event": "agent_update", "agent": res["agent"]})
+                    ag = res["agent"]
+                    if ag.get("id"):
+                        self._agent_sig[ag["id"]] = self._agent_signature(ag)
+                    emit({"event": "agent_update", "agent": ag})
                 elif res.get("error"):
                     emit({"event": "error", "message": res["error"]})
             threading.Thread(target=_launch, daemon=True).start()
@@ -825,14 +859,34 @@ class ApsaraDaemon:
 
     def run(self) -> None:
         threading.Thread(target=self.refresh_snapshot, daemon=True).start()
-        # Periodic light poll for background agent status updates even when voice isn't open
+        # Periodic diff poll for background agent status & thoughtSummary updates even when voice isn't open
         def _poll():
+            has_active_agent = False
             while self.running:
-                time.sleep(3.0)
+                time.sleep(0.6 if has_active_agent else 2.5)
                 if not self.voice_active:
                     agents = http_json("GET", "/api/agents", timeout=2.0)
                     if agents.get("success"):
-                        emit({"event": "agents_snapshot", "agents": agents.get("agents", [])})
+                        agents_list = agents.get("agents", [])
+                        has_active_agent = any(
+                            isinstance(a, dict) and a.get("status") in ("queued", "in_progress")
+                            for a in agents_list
+                        )
+                        changed = False
+                        # Emit oldest-changed first or preserve list order? Reverse so new items emit updates cleanly
+                        for ag in reversed(agents_list):
+                            if not isinstance(ag, dict) or not ag.get("id"):
+                                continue
+                            aid = ag["id"]
+                            sig = self._agent_signature(ag)
+                            if self._agent_sig.get(aid) != sig:
+                                self._agent_sig[aid] = sig
+                                changed = True
+                                emit({"event": "agent_update", "agent": ag})
+                        if changed:
+                            emit({"event": "agents_snapshot", "agents": agents_list})
+                else:
+                    has_active_agent = False
         threading.Thread(target=_poll, daemon=True).start()
 
         try:

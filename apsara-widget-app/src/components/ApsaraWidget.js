@@ -124,6 +124,7 @@ const ApsaraWidget = () => {
   const transcriptPinnedRef = useRef(true);
   const transcriptHoveredRef = useRef(false);
   const openTurnRoleRef = useRef('');
+  const agentThoughtLenRef = useRef({});
   const transcriptScrollRef = useRef(null);
   const screenStreamRef = useRef(null); // Screen capture stream
   const screenCaptureIntervalRef = useRef(null); // Interval for capturing frames
@@ -181,7 +182,7 @@ const ApsaraWidget = () => {
     setLiveActivity({ role, text: clean, badge, ts: Date.now() });
     setShowTranscriptCard(true);
 
-    const streamable = role === 'user' || role === 'assistant';
+    const streamable = role === 'user' || role === 'assistant' || role === 'thought';
     setTranscriptTurns((prev) => {
       const next = prev.slice();
       const last = next[next.length - 1];
@@ -190,7 +191,7 @@ const ApsaraWidget = () => {
           ...last,
           badge: badge || last.badge,
           text: clean,
-          streaming: role === 'assistant',
+          streaming: role === 'assistant' || role === 'thought',
         };
       } else {
         if (last && last.streaming) {
@@ -201,7 +202,7 @@ const ApsaraWidget = () => {
           role,
           badge: badge || '',
           text: clean,
-          streaming: role === 'assistant',
+          streaming: role === 'assistant' || role === 'thought',
         });
         openTurnRoleRef.current = streamable ? role : '';
       }
@@ -615,6 +616,18 @@ const ApsaraWidget = () => {
             copy[idx] = updated;
             return copy;
           });
+          if (liveConfigRef.current?.includeThoughts !== false && updated.thoughtSummary) {
+            const prevLen = agentThoughtLenRef.current[updated.id] || 0;
+            if (updated.thoughtSummary.length > prevLen) {
+              agentThoughtLenRef.current[updated.id] = updated.thoughtSummary.length;
+              showActivityPill(
+                'thought',
+                `[${updated.modelLabel || updated.model}] ${updated.thoughtSummary}`,
+                'THINK',
+                20000
+              );
+            }
+          }
           if (updated.status === 'completed' || updated.status === 'failed') {
             showActivityPill(
               'agent',
@@ -641,16 +654,16 @@ const ApsaraWidget = () => {
         break;
 
       case 'thought':
-        if (message.text) {
-          showActivityPill('thought', message.text, 'THINKING', 7000);
+        if (message.text && liveConfigRef.current?.includeThoughts !== false) {
+          showActivityPill('thought', message.text, 'THINK', 15000);
         }
         break;
 
       case 'interaction_status':
         setInteractionStatus(message.status || null);
-        if (message.status === 'THINKING' || message.status === 'PROCESSING') {
+        if (['IN_PROGRESS', 'THINKING', 'PROCESSING'].includes(message.status)) {
           setStatusText('Thinking...');
-        } else if (message.status === 'IDLE' && isListeningRef.current) {
+        } else if (message.status === 'IDLE' && isListeningRef.current && !isPlayingRef.current) {
           setStatusText('Listening...');
         }
         break;
@@ -679,7 +692,7 @@ const ApsaraWidget = () => {
         finishTranscriptTurn();
         setIsPlaying(false);
         isPlayingRef.current = false;
-        setInteractionStatus(null);
+        setInteractionStatus((prev) => (prev === 'IN_PROGRESS' ? prev : null));
         break;
 
       case 'interrupted':
@@ -2165,6 +2178,9 @@ const ApsaraWidget = () => {
             </span>
             {(isPlaying || transcriptTurns.some((t) => t.streaming)) && (
               <span className="activity-live-dot" title="Streaming live" />
+            )}
+            {['IN_PROGRESS', 'THINKING', 'PROCESSING'].includes(interactionStatus) && (
+              <span className="activity-thinking-chip">THINKING</span>
             )}
             {isScreenSharing && liveConfig.proactiveVideo !== false && (
               <span className="activity-vision-chip">PROACTIVE VISION</span>
