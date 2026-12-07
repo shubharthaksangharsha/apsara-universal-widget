@@ -62,8 +62,11 @@ const ApsaraWidget = () => {
     vadMode: 'auto',
     startSensitivity: 'HIGH',
     endSensitivity: 'LOW',
-    silenceDurationMs: 450,
+    prefixPaddingMs: 60,
+    silenceDurationMs: 380,
     contextCompression: true,
+    proactiveAudio: true,
+    proactiveVideo: true,
   });
   const [liveModels, setLiveModels] = useState([]);
   const [availableVoices, setAvailableVoices] = useState(['Aoede', 'Kore', 'Puck', 'Charon', 'Fenrir', 'Leda', 'Orus', 'Zephyr']);
@@ -75,6 +78,10 @@ const ApsaraWidget = () => {
   const [selectedAgentModel, setSelectedAgentModel] = useState('gemini-4-hydrogen');
   const [interactionStatus, setInteractionStatus] = useState(null);
   const [liveActivity, setLiveActivity] = useState(null); // { role, text, badge }
+  const [transcriptTurns, setTranscriptTurns] = useState([]);
+  const [showTranscriptCard, setShowTranscriptCard] = useState(false);
+  const [transcriptPinned, setTranscriptPinned] = useState(true);
+  const [transcriptExpanded, setTranscriptExpanded] = useState(false);
   const [showTextBar, setShowTextBar] = useState(false);
   const [textMessage, setTextMessage] = useState('');
   const [isPttActive, setIsPttActive] = useState(false);
@@ -96,8 +103,17 @@ const ApsaraWidget = () => {
   const isMutedRef = useRef(false); // Track mute state in ref for callback
   const isListeningRef = useRef(false); // Track listening state in ref for animation
   const isPlayingRef = useRef(false); // Track playing state in ref for visualization
+  const playEpochRef = useRef(0);
+  const processingAudioRef = useRef(false);
+  const suppressAudioUntilRef = useRef(0);
+  const micBargeStreakRef = useRef(0);
+  const liveConfigRef = useRef(liveConfig);
   const lastLevelEmitRef = useRef(0);
   const activityHideTimerRef = useRef(null);
+  const transcriptPinnedRef = useRef(true);
+  const transcriptHoveredRef = useRef(false);
+  const openTurnRoleRef = useRef('');
+  const transcriptScrollRef = useRef(null);
   const screenStreamRef = useRef(null); // Screen capture stream
   const screenCaptureIntervalRef = useRef(null); // Interval for capturing frames
   const cameraStreamRef = useRef(null); // Camera stream
@@ -147,17 +163,93 @@ const ApsaraWidget = () => {
     debugLog(`🎨 Theme changed to: ${themeName}`);
   };
 
-  // Helper to show transient status/transcript pill above widget
-  const showActivityPill = (role, text, badge = null, autoHideMs = 12000) => {
-    if (!text) return;
-    setLiveActivity({ role, text, badge, ts: Date.now() });
+  // Helper to append/update OpenGrokBot-style auto-scrolling transcript turns
+  const showActivityPill = (role, text, badge = null, autoHideMs = 26000) => {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    setLiveActivity({ role, text: clean, badge, ts: Date.now() });
+    setShowTranscriptCard(true);
+
+    const streamable = role === 'user' || role === 'assistant';
+    setTranscriptTurns((prev) => {
+      const next = prev.slice();
+      const last = next[next.length - 1];
+      if (streamable && last && last.role === role && openTurnRoleRef.current === role) {
+        next[next.length - 1] = {
+          ...last,
+          badge: badge || last.badge,
+          text: clean,
+          streaming: role === 'assistant',
+        };
+      } else {
+        if (last && last.streaming) {
+          next[next.length - 1] = { ...last, streaming: false };
+        }
+        next.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          role,
+          badge: badge || '',
+          text: clean,
+          streaming: role === 'assistant',
+        });
+        openTurnRoleRef.current = streamable ? role : '';
+      }
+      return next.slice(-20);
+    });
+
     if (activityHideTimerRef.current) clearTimeout(activityHideTimerRef.current);
     if (autoHideMs > 0) {
       activityHideTimerRef.current = setTimeout(() => {
-        setLiveActivity(null);
+        if (transcriptExpanded || !transcriptPinnedRef.current || transcriptHoveredRef.current || isPlayingRef.current) {
+          return;
+        }
+        setShowTranscriptCard(false);
       }, autoHideMs);
     }
   };
+
+  const finishTranscriptTurn = () => {
+    openTurnRoleRef.current = '';
+    setTranscriptTurns((prev) =>
+      prev.length > 0 && prev[prev.length - 1].streaming
+        ? [...prev.slice(0, -1), { ...prev[prev.length - 1], streaming: false }]
+        : prev
+    );
+  };
+
+  const clearTranscript = (e) => {
+    if (e) e.stopPropagation();
+    openTurnRoleRef.current = '';
+    setTranscriptTurns([]);
+    setLiveActivity(null);
+    setShowTranscriptCard(false);
+    setTranscriptExpanded(false);
+    transcriptPinnedRef.current = true;
+    setTranscriptPinned(true);
+  };
+
+  const handleTranscriptScroll = () => {
+    const el = transcriptScrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (dist > 28 && el.scrollHeight > el.clientHeight) {
+      if (transcriptPinnedRef.current) {
+        transcriptPinnedRef.current = false;
+        setTranscriptPinned(false);
+      }
+    } else if (dist <= 12) {
+      if (!transcriptPinnedRef.current) {
+        transcriptPinnedRef.current = true;
+        setTranscriptPinned(true);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!transcriptPinnedRef.current) return;
+    const el = transcriptScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [transcriptTurns, transcriptExpanded, showTranscriptCard]);
 
   // Remove preload theme class from body on mount (added in index.html to prevent white flash)
   useEffect(() => {
@@ -189,6 +281,10 @@ const ApsaraWidget = () => {
       console.error('❌ Failed to save theme:', e);
     }
   }, [currentTheme]);
+
+  useEffect(() => {
+    liveConfigRef.current = liveConfig;
+  }, [liveConfig]);
 
   // Save screen resolution to localStorage when changed
   useEffect(() => {
@@ -506,6 +602,9 @@ const ApsaraWidget = () => {
         break;
 
       case 'transcript':
+        if (message.role === 'user') {
+          suppressAudioUntilRef.current = 0;
+        }
         if (message.text) {
           showActivityPill(
             message.role || 'assistant',
@@ -551,12 +650,16 @@ const ApsaraWidget = () => {
         break;
 
       case 'turn_complete':
+        suppressAudioUntilRef.current = 0;
+        finishTranscriptTurn();
         setIsPlaying(false);
         isPlayingRef.current = false;
         setInteractionStatus(null);
         break;
 
       case 'interrupted':
+        suppressAudioUntilRef.current = 0;
+        finishTranscriptTurn();
         stopAudioPlayback();
         setInteractionStatus(null);
         setStatusText('Listening...');
@@ -619,17 +722,19 @@ const ApsaraWidget = () => {
 
   // Handle Gemini message
   const handleGeminiMessage = (data) => {
-    if (data.data) {
+    if (data.data && performance.now() >= suppressAudioUntilRef.current) {
       addAudioToQueue(data.data);
     }
 
     if (data.serverContent) {
       if (data.serverContent.interrupted) {
+        suppressAudioUntilRef.current = 0;
         stopAudioPlayback();
         setStatusText('Listening...');
       }
 
       if (data.serverContent.turnComplete) {
+        suppressAudioUntilRef.current = 0;
         setIsPlaying(false);
       }
     }
@@ -669,8 +774,8 @@ const ApsaraWidget = () => {
       analyserRef.current = analyser;
       microphone.connect(analyser);
 
-      // Set up processor
-      const processor = audioContext.createScriptProcessor(4096, 1, 1);
+      // Set up processor (1024 samples = 64ms @ 16kHz for snappy streaming & barge-in)
+      const processor = audioContext.createScriptProcessor(1024, 1, 1);
       processorRef.current = processor;
       microphone.connect(processor);
       processor.connect(audioContext.destination);
@@ -684,7 +789,7 @@ const ApsaraWidget = () => {
         // Check mute status FIRST before anything else
         const muted = isMutedRef.current;
         if (muted) {
-          // Don't even process the audio when muted
+          micBargeStreakRef.current = 0;
           return;
         }
         
@@ -692,11 +797,30 @@ const ApsaraWidget = () => {
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
         const inputData = e.inputBuffer.getChannelData(0);
+        let sumSq = 0;
+        for (let i = 0; i < inputData.length; i++) {
+          sumSq += inputData[i] * inputData[i];
+        }
+        const rms = Math.sqrt(sumSq / inputData.length);
+        if (isPlayingRef.current && rms > 0.045) {
+          micBargeStreakRef.current += 1;
+          if (micBargeStreakRef.current >= 2) {
+            micBargeStreakRef.current = 0;
+            suppressAudioUntilRef.current = performance.now() + 650;
+            stopAudioPlayback();
+            setStatusText('Listening...');
+            try {
+              ws.send(JSON.stringify({ type: 'interrupt' }));
+            } catch (err) {
+              // Ignore
+            }
+          }
+        } else {
+          micBargeStreakRef.current = 0;
+        }
+
         const pcmData = convertToPCM16(inputData);
         const base64Audio = btoa(String.fromCharCode(...new Uint8Array(pcmData)));
-
-        // 🔍 DEBUG: Log audio being sent
-        debugLog('🎤 Sending audio chunk:', base64Audio.length, 'bytes');
 
         try {
           ws.send(JSON.stringify({
@@ -799,18 +923,22 @@ const ApsaraWidget = () => {
 
   const addAudioToQueue = (base64Audio) => {
     audioQueueRef.current.push(base64Audio);
-    if (!isPlaying) {
+    if (!processingAudioRef.current) {
       processAudioQueue();
     }
   };
 
   const processAudioQueue = async () => {
+    const myEpoch = playEpochRef.current;
     if (audioQueueRef.current.length === 0) {
+      processingAudioRef.current = false;
       if (scheduledSourcesRef.current.length > 0 && playbackContextRef.current) {
         const currentTime = playbackContextRef.current.currentTime;
         const hasActiveAudio = scheduledSourcesRef.current.some(item => item.endTime > currentTime);
         if (hasActiveAudio) {
-          setTimeout(() => processAudioQueue(), 50);
+          setTimeout(() => {
+            if (myEpoch === playEpochRef.current) processAudioQueue();
+          }, 50);
           return;
         }
       }
@@ -820,13 +948,22 @@ const ApsaraWidget = () => {
       return;
     }
 
+    processingAudioRef.current = true;
     setIsPlaying(true);
     isPlayingRef.current = true; // Update ref for visualization
     setStatusText('Talk to interrupt');
 
     await initPlaybackContext();
+    if (myEpoch !== playEpochRef.current) {
+      processingAudioRef.current = false;
+      return;
+    }
 
     const base64Audio = audioQueueRef.current.shift();
+    if (!base64Audio) {
+      processingAudioRef.current = false;
+      return;
+    }
 
     try {
       const binaryString = atob(base64Audio);
@@ -844,12 +981,16 @@ const ApsaraWidget = () => {
         channelData[i] = int16 / 32768.0;
       }
 
-      scheduleAudioBuffer(audioBuffer);
+      if (myEpoch === playEpochRef.current) {
+        scheduleAudioBuffer(audioBuffer);
+      }
     } catch (error) {
       console.error('Audio decode error:', error);
     }
 
-    setTimeout(() => processAudioQueue(), 5);
+    setTimeout(() => {
+      if (myEpoch === playEpochRef.current) processAudioQueue();
+    }, 5);
   };
 
   const scheduleAudioBuffer = (audioBuffer) => {
@@ -894,8 +1035,12 @@ const ApsaraWidget = () => {
   };
 
   const stopAudioPlayback = () => {
+    playEpochRef.current += 1;
+    processingAudioRef.current = false;
     audioQueueRef.current = [];
+    isPlayingRef.current = false;
     setIsPlaying(false);
+    setAudioLevel(0);
 
     scheduledSourcesRef.current.forEach(item => {
       try {
@@ -1156,43 +1301,72 @@ const ApsaraWidget = () => {
       });
       
       const canvas = document.createElement('canvas');
-      // Use selected resolution for canvas
       canvas.width = resolution.width;
       canvas.height = resolution.height;
       const ctx = canvas.getContext('2d');
-      debugLog(`✅ Canvas created at ${canvas.width}x${canvas.height}`);
-      
-      // Log screen sharing start with resolution (always visible in terminal)
+
+      const diffCanvas = document.createElement('canvas');
+      diffCanvas.width = 64;
+      diffCanvas.height = 36;
+      const diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true });
+      let prevThumbData = null;
+      let lastFrameSentAt = 0;
+
       console.log(`✅ Screen sharing started: ${resolution.label} (${canvas.width}x${canvas.height})`);
-      
-      // Capture and send frames at ~2 fps
+
+      // Capture with smart change gating when Proactive Video is active
       screenCaptureIntervalRef.current = setInterval(() => {
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
           debugLog('⚠️ WebSocket not ready, stopping screen share');
           stopScreenShare();
           return;
         }
-        
+
         try {
-          // Draw current frame to canvas
+          const proactiveOn = liveConfigRef.current?.proactiveVideo !== false;
+          const now = Date.now();
+          let shouldSend = true;
+          let currentThumb = null;
+
+          if (proactiveOn && diffCtx) {
+            diffCtx.drawImage(video, 0, 0, diffCanvas.width, diffCanvas.height);
+            currentThumb = diffCtx.getImageData(0, 0, diffCanvas.width, diffCanvas.height).data;
+            let changed = 0;
+            const total = currentThumb.length / 4;
+            if (!prevThumbData) {
+              shouldSend = true;
+            } else {
+              for (let i = 0; i < currentThumb.length; i += 4) {
+                const delta =
+                  Math.abs(currentThumb[i] - prevThumbData[i]) +
+                  Math.abs(currentThumb[i + 1] - prevThumbData[i + 1]) +
+                  Math.abs(currentThumb[i + 2] - prevThumbData[i + 2]);
+                if (delta > 54) changed += 1;
+              }
+              const diffRatio = total > 0 ? changed / total : 1;
+              const elapsed = now - lastFrameSentAt;
+              shouldSend = (diffRatio >= 0.03 && elapsed >= 1800) || elapsed >= 10000;
+            }
+          }
+
+          if (!shouldSend) return;
+
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          
-          // Convert to base64 JPEG
           const dataURL = canvas.toDataURL('image/jpeg', 0.8);
           const base64data = dataURL.split(',')[1];
-          
-          // Send frame to backend
+
           wsRef.current.send(JSON.stringify({
             type: 'video',
             data: base64data,
             mimeType: 'image/jpeg'
           }));
-          
-          debugLog('📹 Sent screen frame');
+
+          if (currentThumb) prevThumbData = new Uint8ClampedArray(currentThumb);
+          lastFrameSentAt = now;
         } catch (err) {
           console.error('Error capturing frame:', err);
         }
-      }, 500); // 2 fps
+      }, 650);
       
       // Handle stream end (user clicks "Stop sharing")
       stream.getVideoTracks()[0].onended = () => {
@@ -1942,17 +2116,86 @@ const ApsaraWidget = () => {
         </svg>
       </button>
 
-      {/* Live transcript / thinking / agent activity floating pill above the widget */}
-      {liveActivity && (
+      {/* OpenGrokBot-style Auto-Scrolling Transcript Card with Automatic Chips */}
+      {showTranscriptCard && transcriptTurns.length > 0 && (
         <div
-          className={`activity-pill role-${liveActivity.role}`}
-          role="status"
-          aria-live="polite"
-          onClick={() => setLiveActivity(null)}
-          title="Click to dismiss"
+          className={`activity-card role-${liveActivity?.role || 'assistant'} ${transcriptExpanded ? 'expanded' : ''}`}
+          role="region"
+          aria-label="Conversation transcript"
+          onClick={(e) => e.stopPropagation()}
+          onMouseEnter={() => { transcriptHoveredRef.current = true; }}
+          onMouseLeave={() => { transcriptHoveredRef.current = false; }}
         >
-          {liveActivity.badge && <span className="activity-badge">{liveActivity.badge}</span>}
-          <span className="activity-text">{liveActivity.text}</span>
+          <div className="activity-card-header">
+            <span className="activity-badge">
+              {liveActivity?.badge || 'TRANSCRIPT'}
+            </span>
+            {(isPlaying || transcriptTurns.some((t) => t.streaming)) && (
+              <span className="activity-live-dot" title="Streaming live" />
+            )}
+            {isScreenSharing && liveConfig.proactiveVideo !== false && (
+              <span className="activity-vision-chip">PROACTIVE VISION</span>
+            )}
+            <div className="activity-header-spacer" />
+            <button
+              type="button"
+              className={`activity-chip ${transcriptPinned ? 'pinned' : 'unpinned'}`}
+              onClick={() => {
+                if (!transcriptPinned) {
+                  transcriptPinnedRef.current = true;
+                  setTranscriptPinned(true);
+                  const el = transcriptScrollRef.current;
+                  if (el) el.scrollTop = el.scrollHeight;
+                } else {
+                  transcriptPinnedRef.current = false;
+                  setTranscriptPinned(false);
+                }
+              }}
+              title={transcriptPinned ? 'Auto-scroll enabled (click to pause)' : 'Jump to bottom & resume auto-scroll'}
+            >
+              {transcriptPinned ? 'Auto' : '↓ Live'}
+            </button>
+            <button
+              type="button"
+              className={`activity-chip ${transcriptExpanded ? 'active' : ''}`}
+              onClick={() => setTranscriptExpanded((prev) => !prev)}
+            >
+              {transcriptExpanded ? 'Compact' : 'Expand'}
+            </button>
+            <button
+              type="button"
+              className="activity-chip subtle"
+              onClick={clearTranscript}
+              title="Clear transcript"
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              className="activity-chip close"
+              onClick={() => setShowTranscriptCard(false)}
+              title="Hide transcript"
+              aria-label="Hide transcript"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div
+            ref={transcriptScrollRef}
+            className="activity-scroll"
+            onScroll={handleTranscriptScroll}
+          >
+            {transcriptTurns.map((turn) => (
+              <div key={turn.id} className={`activity-turn role-${turn.role}`}>
+                {turn.badge && <span className="activity-turn-badge">{turn.badge}</span>}
+                <span className="activity-turn-text">
+                  {turn.text}
+                  {turn.streaming && <span className="activity-caret" aria-hidden="true" />}
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -2322,6 +2565,46 @@ const ApsaraWidget = () => {
                         <option value="auto">Automatic VAD</option>
                         <option value="manual">Manual PTT</option>
                       </select>
+                    </div>
+                  </div>
+
+                  <div className="setting-group">
+                    <label className="setting-label">Proactive Vision &amp; Audio</label>
+                    <div className="chip-grid">
+                      <button
+                        type="button"
+                        className={`choice-chip ${liveConfig.proactiveVideo !== false ? 'active' : ''}`}
+                        onClick={() => {
+                          const nextVal = liveConfig.proactiveVideo === false;
+                          handleUpdateLiveConfig(
+                            {
+                              proactiveVideo: nextVal,
+                              ...(nextVal ? { proactiveAudio: true } : {}),
+                            },
+                            true
+                          );
+                        }}
+                        title="Let Gemini Live proactively comment on meaningful screen or camera changes"
+                      >
+                        Proactive Video: {liveConfig.proactiveVideo !== false ? 'ON' : 'OFF'}
+                      </button>
+                      <button
+                        type="button"
+                        className={`choice-chip ${liveConfig.proactiveAudio !== false ? 'active' : ''}`}
+                        onClick={() => {
+                          const nextVal = liveConfig.proactiveAudio === false;
+                          handleUpdateLiveConfig(
+                            {
+                              proactiveAudio: nextVal,
+                              ...(nextVal ? {} : { proactiveVideo: false }),
+                            },
+                            true
+                          );
+                        }}
+                        title="Let Apsara ignore background chatter and respond only when spoken to or on proactive video events"
+                      >
+                        Proactive Audio: {liveConfig.proactiveAudio !== false ? 'ON' : 'OFF'}
+                      </button>
                     </div>
                   </div>
                 </div>

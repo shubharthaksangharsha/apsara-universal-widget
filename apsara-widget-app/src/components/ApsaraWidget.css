@@ -908,25 +908,24 @@ body.screen-sharing-active::before {
     text-align: center;
 }
 
-/* Transcript / Thinking / Agent Status Floating Pill Above Main Bar */
-.activity-pill {
+/* OpenGrokBot-style Auto-Scrolling Transcript Card Floating Above Main Bar */
+.activity-card {
     position: fixed;
     bottom: 88px;
     left: 50%;
     transform: translateX(-50%);
-    max-width: min(460px, calc(100vw - 32px));
+    width: min(460px, calc(100vw - 24px));
     display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 8px 14px;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 12px;
     border-radius: 16px;
-    background: rgba(15, 23, 42, 0.88);
+    background: rgba(15, 23, 42, 0.90);
     color: #f8fafc;
     border: 1px solid rgba(255, 255, 255, 0.14);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
     backdrop-filter: blur(18px);
     font-size: 12px;
-    cursor: pointer;
     z-index: 9996;
     opacity: 1;
     transition-property: opacity, transform;
@@ -936,39 +935,227 @@ body.screen-sharing-active::before {
 }
 
 @starting-style {
-    .activity-pill {
+    .activity-card {
         opacity: 0;
         transform: translateX(-50%) translateY(8px);
     }
+}
+
+.activity-card-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: nowrap;
+}
+
+.activity-header-spacer {
+    flex: 1;
+    min-width: 4px;
 }
 
 .activity-badge {
     font-size: 9px;
     font-weight: 700;
     letter-spacing: 0.5px;
-    padding: 2px 6px;
+    padding: 2px 7px;
     border-radius: 999px;
     background: rgba(56, 189, 248, 0.22);
     color: #7dd3fc;
     flex-shrink: 0;
 }
 
-.activity-pill.role-thought .activity-badge {
+.activity-card.role-thought .activity-badge {
     background: rgba(250, 204, 21, 0.22);
     color: #fde047;
 }
 
-.activity-pill.role-agent .activity-badge {
+.activity-card.role-agent .activity-badge {
     background: rgba(236, 72, 153, 0.22);
     color: #f9a8d4;
 }
 
-.activity-text {
-    white-space: normal;
+.activity-vision-chip {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(34, 211, 238, 0.18);
+    color: #67e8f9;
+    flex-shrink: 0;
+}
+
+.activity-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #38bdf8;
+    opacity: 0.9;
+    flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .activity-live-dot {
+        animation: apsara-stream-pulse 1.2s ease-in-out infinite;
+    }
+}
+
+@keyframes apsara-stream-pulse {
+    0%, 100% { opacity: 0.95; }
+    50% { opacity: 0.28; }
+}
+
+.activity-chip {
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.08);
+    color: #e2e8f0;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    cursor: pointer;
+    line-height: 1.4;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.activity-chip:hover {
+    background: rgba(255, 255, 255, 0.16);
+}
+
+.activity-chip.pinned,
+.activity-chip.active {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #7dd3fc;
+}
+
+.activity-chip.unpinned {
+    background: rgba(14, 165, 233, 0.30);
+    border-color: #38bdf8;
+    color: #ffffff;
+}
+
+.activity-chip.subtle {
+    color: #94a3b8;
+}
+
+.activity-chip.close {
+    padding: 2px 6px;
+}
+
+.activity-scroll {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 160px;
+    overflow-y: auto;
+    padding-right: 4px;
+    container-type: scroll-state;
+}
+
+.activity-card.expanded .activity-scroll {
+    max-height: 310px;
+}
+
+.activity-scroll::before,
+.activity-scroll::after {
+    content: "";
+    display: block;
+    position: sticky;
+    block-size: 0.75rem;
+    z-index: 1;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.2s;
+    flex-shrink: 0;
+}
+
+.activity-scroll::before {
+    inset-block-start: 0;
+    margin-block-end: -0.75rem;
+    background: radial-gradient(farthest-side at 50% 0, rgb(0 0 0 / 0.28), transparent);
+}
+
+.activity-scroll::after {
+    inset-block-end: 0;
+    margin-block-start: -0.75rem;
+    background: radial-gradient(farthest-side at 50% 100%, rgb(0 0 0 / 0.28), transparent);
+}
+
+@container scroll-state(scrollable: block-start) {
+    .activity-scroll::before {
+        opacity: 1;
+    }
+}
+
+@container scroll-state(scrollable: block-end) {
+    .activity-scroll::after {
+        opacity: 1;
+    }
+}
+
+@supports not (container-type: scroll-state) {
+    .activity-scroll::before,
+    .activity-scroll::after {
+        animation: apsara-show-scroll-shadow linear both;
+        animation-timeline: scroll();
+    }
+    .activity-scroll::before {
+        animation-range: 0 2rem;
+    }
+    .activity-scroll::after {
+        animation-direction: reverse;
+        animation-range: calc(100% - 2rem) 100%;
+    }
+}
+
+@keyframes apsara-show-scroll-shadow {
+    to { opacity: 1; }
+}
+
+.activity-turn {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    line-height: 1.42;
+}
+
+.activity-turn-badge {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.18);
+    color: #7dd3fc;
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+
+.activity-turn.role-user .activity-turn-badge {
+    background: rgba(148, 163, 184, 0.20);
+    color: #cbd5e1;
+}
+
+.activity-turn.role-user .activity-turn-text {
+    color: #cbd5e1;
+}
+
+.activity-turn-text {
+    white-space: pre-wrap;
     word-break: break-word;
-    line-height: 1.38;
-    max-height: 74px;
-    overflow: hidden;
+    flex: 1;
+    min-width: 0;
+}
+
+.activity-caret {
+    display: inline-block;
+    width: 6px;
+    height: 11px;
+    margin-left: 4px;
+    vertical-align: text-bottom;
+    border-radius: 1px;
+    background: #38bdf8;
+    opacity: 0.85;
 }
 
 /* Inline Quick Text & Manual Push-to-Talk Bar */
@@ -1000,9 +1187,8 @@ body.screen-sharing-active::before {
     }
 }
 
-.activity-pill + .quick-text-bar,
-.quick-text-bar ~ .activity-pill {
-    bottom: 132px;
+.apsara-widget:has(.quick-text-bar) .activity-card {
+    bottom: 136px;
 }
 
 .quick-text-input {

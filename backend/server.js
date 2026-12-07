@@ -67,11 +67,13 @@ let serverLiveConfig = {
   vadMode: 'auto',
   startSensitivity: 'HIGH',
   endSensitivity: 'LOW',
-  prefixPaddingMs: 120,
-  silenceDurationMs: 450,
+  prefixPaddingMs: 60,
+  silenceDurationMs: 380,
   mediaResolution: 'MEDIA_RESOLUTION_HIGH',
   contextCompression: true,
   defaultScheduling: 'WHEN_IDLE',
+  proactiveAudio: true,
+  proactiveVideo: true,
 };
 
 function loadServerLiveConfig() {
@@ -580,7 +582,7 @@ wss.on('connection', (clientWs) => {
         }
 
         case 'interrupt': {
-          safeSend({ type: 'interrupted', timestamp: Date.now() });
+          manager.clientInterrupt();
           break;
         }
 

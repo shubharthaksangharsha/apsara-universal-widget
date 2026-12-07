@@ -18,6 +18,8 @@ const {
   GoogleGenAI,
   Modality,
   Behavior,
+  ActivityHandling,
+  TurnCoverage,
   StartSensitivity,
   EndSensitivity,
   FunctionResponseScheduling,
@@ -183,11 +185,13 @@ class LiveSessionManager {
       vadMode: initialConfig.vadMode || 'auto', // 'auto' | 'manual'
       startSensitivity: initialConfig.startSensitivity || 'HIGH',
       endSensitivity: initialConfig.endSensitivity || 'LOW',
-      prefixPaddingMs: Number(initialConfig.prefixPaddingMs ?? 120),
-      silenceDurationMs: Number(initialConfig.silenceDurationMs ?? 450),
+      prefixPaddingMs: Number(initialConfig.prefixPaddingMs ?? 60),
+      silenceDurationMs: Number(initialConfig.silenceDurationMs ?? 380),
       mediaResolution: initialConfig.mediaResolution || 'MEDIA_RESOLUTION_HIGH',
       contextCompression: initialConfig.contextCompression !== false,
       defaultScheduling: initialConfig.defaultScheduling || 'WHEN_IDLE',
+      proactiveAudio: initialConfig.proactiveAudio !== false,
+      proactiveVideo: initialConfig.proactiveVideo !== false,
     };
 
     this.session = null;
@@ -203,6 +207,7 @@ class LiveSessionManager {
     this.goAwayTimer = null;
     this.inputTranscriptBuf = '';
     this.outputTranscriptBuf = '';
+    this._suppressOldAudioUntil = 0;
   }
 
   getPublicConfig() {
@@ -230,18 +235,24 @@ class LiveSessionManager {
       'mediaResolution',
       'contextCompression',
       'defaultScheduling',
+      'proactiveAudio',
+      'proactiveVideo',
     ];
     for (const key of allowed) {
       if (patch[key] !== undefined) {
         this.config[key] = key === 'model' ? normalizeLiveModelId(patch[key]) : patch[key];
       }
     }
+    // Gemini Live requires proactiveAudio whenever proactiveVideo is active
+    if (this.config.proactiveVideo) {
+      this.config.proactiveAudio = true;
+    }
     this.config.model = normalizeLiveModelId(this.config.model);
     this.requestedModel = this.config.model;
     return this.getPublicConfig();
   }
 
-  _buildConnectConfig(modelId, caps, { allowSearchGrounding = true } = {}) {
+  _buildConnectConfig(modelId, caps, { allowSearchGrounding = true, allowProactivity = true } = {}) {
     const rawTools = typeof this.getTools === 'function' ? this.getTools() : [];
     const filteredTools = allowSearchGrounding
       ? rawTools
@@ -260,9 +271,21 @@ class LiveSessionManager {
     const useTextOnly =
       this.config.modality === 'TEXT' && (caps.is31FlashLive || caps.is25Live);
 
+    const proactiveVideoActive = Boolean(
+      allowProactivity && this.config.proactiveVideo && caps.supportsProactiveVideo
+    );
+    const proactiveAudioActive = Boolean(
+      allowProactivity && (this.config.proactiveAudio || proactiveVideoActive)
+    );
+
+    const baseInstruction = String(this.systemInstruction || '').trim();
+    const systemInstruction = proactiveVideoActive
+      ? `${baseInstruction}\n\n[Proactive Screen & Camera Guidance]\nYou receive live visual frames while screen/camera sharing is active. Speak proactively ONLY when you notice a meaningful change, error, compiler/runtime failure, warning, or helpful insight—stay quiet when the screen is idle or unchanged. Keep proactive comments brief (1-2 sentences).`
+      : baseInstruction;
+
     const cfg = {
       responseModalities: [useTextOnly ? Modality.TEXT : Modality.AUDIO],
-      systemInstruction: this.systemInstruction,
+      systemInstruction,
       sessionResumption: this.resumptionHandle
         ? { handle: this.resumptionHandle }
         : {},
@@ -286,13 +309,17 @@ class LiveSessionManager {
       cfg.mediaResolution = this.config.mediaResolution;
     }
 
-    // VAD configuration
+    // VAD + barge-in interruption + screen/camera video turn coverage
     if (this.config.vadMode === 'manual') {
       cfg.realtimeInputConfig = {
         automaticActivityDetection: { disabled: true },
+        activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+        turnCoverage: TurnCoverage.TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO,
       };
     } else {
       cfg.realtimeInputConfig = {
+        activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+        turnCoverage: TurnCoverage.TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO,
         automaticActivityDetection: {
           disabled: false,
           startOfSpeechSensitivity:
@@ -301,9 +328,16 @@ class LiveSessionManager {
           endOfSpeechSensitivity:
             END_SENSITIVITY_MAP[this.config.endSensitivity] ||
             EndSensitivity.END_SENSITIVITY_LOW,
-          prefixPaddingMs: Math.max(20, Number(this.config.prefixPaddingMs) || 120),
-          silenceDurationMs: Math.max(100, Number(this.config.silenceDurationMs) || 450),
+          prefixPaddingMs: Math.max(20, Number(this.config.prefixPaddingMs) || 60),
+          silenceDurationMs: Math.max(100, Number(this.config.silenceDurationMs) || 380),
         },
+      };
+    }
+
+    if (proactiveAudioActive || proactiveVideoActive) {
+      cfg.proactivity = {
+        proactiveAudio: proactiveAudioActive,
+        ...(proactiveVideoActive ? { proactiveVideo: true } : {}),
       };
     }
 
@@ -333,12 +367,20 @@ class LiveSessionManager {
    * Attempt to open a single Live API session for `modelId`. Resolves once `setupComplete`
    * fires, or rejects on pre-setup failure so failover chain can try the next model.
    */
-  async _attemptConnectSingle(ai, modelId, resumeHandleOverride = null, { allowSearchGrounding = true } = {}) {
+  async _attemptConnectSingle(
+    ai,
+    modelId,
+    resumeHandleOverride = null,
+    { allowSearchGrounding = true, allowProactivity = true } = {}
+  ) {
     const caps = liveModelCapabilities(modelId);
     if (resumeHandleOverride) {
       this.resumptionHandle = resumeHandleOverride;
     }
-    const connectConfig = this._buildConnectConfig(modelId, caps, { allowSearchGrounding });
+    const connectConfig = this._buildConnectConfig(modelId, caps, {
+      allowSearchGrounding,
+      allowProactivity,
+    });
 
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -449,7 +491,10 @@ class LiveSessionManager {
             });
           }
 
-          await this._attemptConnectSingle(ai, candidateModel, null, { allowSearchGrounding: true });
+          await this._attemptConnectSingle(ai, candidateModel, null, {
+            allowSearchGrounding: true,
+            allowProactivity: true,
+          });
 
           this.emit({
             type: 'live_ready',
@@ -461,23 +506,33 @@ class LiveSessionManager {
           });
           return this.getPublicConfig();
         } catch (err) {
+          const msg = err.message || '';
           const hasGoogleSearch = (typeof this.getTools === 'function' ? this.getTools() : []).some(
             (t) => t && t.googleSearch
           );
-          if (hasGoogleSearch && /quota|billing|1011/i.test(err.message || '')) {
+          const shouldRetryWithoutSearch = hasGoogleSearch && /quota|billing|1011/i.test(msg);
+          const shouldRetryWithoutProactivity =
+            (this.config.proactiveAudio || this.config.proactiveVideo) &&
+            /proactiv|invalid argument|unsupported|turn_coverage/i.test(msg);
+
+          if (shouldRetryWithoutSearch || shouldRetryWithoutProactivity) {
             try {
               this.session?.close?.();
             } catch {}
             this.session = null;
             this.setupCompleted = false;
             try {
-              await this._attemptConnectSingle(ai, candidateModel, null, { allowSearchGrounding: false });
+              await this._attemptConnectSingle(ai, candidateModel, null, {
+                allowSearchGrounding: !shouldRetryWithoutSearch,
+                allowProactivity: !shouldRetryWithoutProactivity,
+              });
               this.emit({
                 type: 'live_ready',
                 model: this.activeModel,
                 requestedModel: this.config.model,
                 usedFallback: this.activeModel !== this.config.model,
-                searchGroundingSkipped: true,
+                searchGroundingSkipped: shouldRetryWithoutSearch,
+                proactivitySkipped: shouldRetryWithoutProactivity,
                 capabilities: this.activeCaps,
                 config: this.getPublicConfig(),
               });
@@ -615,6 +670,7 @@ class LiveSessionManager {
     }
 
     if (sc.inputTranscription?.text) {
+      this._suppressOldAudioUntil = 0;
       this.outputTranscriptBuf = '';
       const chunk = String(sc.inputTranscription.text);
       if (this.inputTranscriptBuf && chunk.startsWith(this.inputTranscriptBuf)) {
@@ -647,8 +703,9 @@ class LiveSessionManager {
     }
 
     if (sc.interrupted) {
+      this._suppressOldAudioUntil = 0;
       this.outputTranscriptBuf = '';
-      this.emit({ type: 'interrupted' });
+      this.emit({ type: 'interrupted', source: 'server' });
     }
 
     if (sc.modelTurn?.parts) {
@@ -656,6 +713,9 @@ class LiveSessionManager {
         if (part.thought && part.text) {
           this.emit({ type: 'thought', text: part.text });
         } else if (part.inlineData?.data && String(part.inlineData.mimeType || '').startsWith('audio/')) {
+          if (Date.now() < this._suppressOldAudioUntil) {
+            continue;
+          }
           this.emit({ type: 'audio', data: part.inlineData.data, mimeType: part.inlineData.mimeType });
         } else if (part.text) {
           this.emit({ type: 'text', text: part.text });
@@ -664,6 +724,7 @@ class LiveSessionManager {
     }
 
     if (sc.turnComplete) {
+      this._suppressOldAudioUntil = 0;
       const finalText = this.outputTranscriptBuf.replace(/\s+/g, ' ').trim();
       this.outputTranscriptBuf = '';
       this.emit({ type: 'turn_complete', finalText });
@@ -785,6 +846,24 @@ class LiveSessionManager {
   sendActivityEnd() {
     if (!this.session) return false;
     this.session.sendRealtimeInput({ activityEnd: {} });
+    return true;
+  }
+
+  /**
+   * Immediately suppress stale in-flight audio chunks from an interrupted turn
+   * while user speech is already streaming to Gemini Live VAD.
+   */
+  clientInterrupt() {
+    this._suppressOldAudioUntil = Date.now() + 750;
+    this.outputTranscriptBuf = '';
+    if (this.session && this.config.vadMode === 'manual') {
+      try {
+        this.session.sendRealtimeInput({ activityStart: {} });
+      } catch {
+        // ignore if socket closing
+      }
+    }
+    this.emit({ type: 'interrupted', source: 'client', timestamp: Date.now() });
     return true;
   }
 

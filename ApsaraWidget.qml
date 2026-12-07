@@ -42,6 +42,8 @@ Item {
   property string configuredVoice: "Aoede"
   property string vadMode: "auto"
   property string thinkingLevel: "medium"
+  property bool proactiveAudio: true
+  property bool proactiveVideo: true
 
   property var liveModels: [
     { id: "gemini-4-live", label: "Gemini 4 Live" },
@@ -57,8 +59,16 @@ Item {
   property string drawerTab: "live" // "live" | "agents" | "tools"
   property bool pttPressed: false
 
+  // OpenGrokBot-style streaming transcript state
   property string activityBadge: ""
   property string activityText: ""
+  property bool showTranscriptCard: false
+  property bool transcriptPinned: true
+  property bool transcriptExpanded: false
+  property bool transcriptHovered: false
+  property bool streamActive: false
+  property string openTurnRole: ""
+  property bool _programmaticScroll: false
   property string selectedAgentModel: "gemini-4-hydrogen"
 
   readonly property int runningAgentCount: {
@@ -116,6 +126,75 @@ Item {
     }
   }
 
+  function pushTranscriptEvent(role, badge, text) {
+    var clean = String(text || "").trim()
+    if (!clean) return
+    root.activityBadge = String(badge || "")
+    root.activityText = clean
+    root.showTranscriptCard = true
+
+    var streamable = (role === "user" || role === "assistant")
+    if (streamable && transcriptModel.count > 0 && root.openTurnRole === role) {
+      var idx = transcriptModel.count - 1
+      var last = transcriptModel.get(idx)
+      if (last && last.role === role) {
+        transcriptModel.setProperty(idx, "entryText", clean)
+        if (badge) transcriptModel.setProperty(idx, "badge", String(badge))
+        transcriptModel.setProperty(idx, "streaming", role === "assistant")
+      } else {
+        transcriptModel.append({ role: String(role), badge: String(badge || ""), entryText: clean, streaming: role === "assistant" })
+      }
+    } else {
+      if (transcriptModel.count > 0) {
+        transcriptModel.setProperty(transcriptModel.count - 1, "streaming", false)
+      }
+      transcriptModel.append({
+        role: String(role || "assistant"),
+        badge: String(badge || ""),
+        entryText: clean,
+        streaming: (role === "assistant")
+      })
+      if (transcriptModel.count > 18) {
+        transcriptModel.remove(0)
+      }
+      root.openTurnRole = streamable ? String(role) : ""
+    }
+
+    root.streamActive = (role === "assistant")
+    if (root.transcriptPinned) {
+      Qt.callLater(root.scrollTranscriptToBottom)
+    }
+    activityHideTimer.restart()
+  }
+
+  function finishStreamingTurn() {
+    root.openTurnRole = ""
+    root.streamActive = false
+    if (transcriptModel.count > 0) {
+      transcriptModel.setProperty(transcriptModel.count - 1, "streaming", false)
+    }
+    activityHideTimer.restart()
+  }
+
+  function clearTranscript() {
+    transcriptModel.clear()
+    root.activityText = ""
+    root.activityBadge = ""
+    root.openTurnRole = ""
+    root.streamActive = false
+    root.showTranscriptCard = false
+    root.transcriptExpanded = false
+    root.transcriptPinned = true
+  }
+
+  function scrollTranscriptToBottom() {
+    if (typeof transcriptFlick === "undefined") return
+    var maxY = Math.max(0, transcriptFlick.contentHeight - transcriptFlick.height)
+    root._programmaticScroll = true
+    transcriptFlick.contentY = maxY
+    root._programmaticScroll = false
+  }
+
   function handleCtlLine(line) {
     if (!line || line.trim() === "") return
     var msg
@@ -134,6 +213,8 @@ Item {
           root.configuredVoice = msg.live.config.voice || root.configuredVoice
           root.vadMode = msg.live.config.vadMode || root.vadMode
           root.thinkingLevel = msg.live.config.thinkingLevel || root.thinkingLevel
+          if (msg.live.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.live.config.proactiveAudio)
+          if (msg.live.config.proactiveVideo !== undefined) root.proactiveVideo = Boolean(msg.live.config.proactiveVideo)
         }
         if (msg.live.models) root.liveModels = msg.live.models
         if (msg.live.voices) root.availableVoices = msg.live.voices
@@ -144,7 +225,12 @@ Item {
       root.voiceConnected = Boolean(msg.connected)
       root.voiceConnecting = Boolean(msg.connecting)
       if (msg.listening !== undefined) root.voiceListening = Boolean(msg.listening)
-      if (msg.speaking !== undefined) root.voiceSpeaking = Boolean(msg.speaking)
+      if (msg.speaking !== undefined) {
+        root.voiceSpeaking = Boolean(msg.speaking)
+        if (!msg.speaking && root.streamActive) {
+          root.finishStreamingTurn()
+        }
+      }
       if (msg.statusText) root.statusText = msg.statusText
     } else if (ev === "audio_level") {
       root.audioLevel = Number(msg.level || 0)
@@ -158,19 +244,25 @@ Item {
       root.screenSharing = Boolean(msg.active)
     } else if (ev === "live_ready") {
       if (msg.model) root.activeModel = msg.model
+      if (msg.config) {
+        if (msg.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.config.proactiveAudio)
+        if (msg.config.proactiveVideo !== undefined) root.proactiveVideo = Boolean(msg.config.proactiveVideo)
+      }
       root.statusText = "Listening..."
     } else if (ev === "live_config" && msg.config) {
       root.configuredModel = msg.config.model || root.configuredModel
       root.configuredVoice = msg.config.voice || root.configuredVoice
       root.vadMode = msg.config.vadMode || root.vadMode
       root.thinkingLevel = msg.config.thinkingLevel || root.thinkingLevel
+      if (msg.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.config.proactiveAudio)
+      if (msg.config.proactiveVideo !== undefined) root.proactiveVideo = Boolean(msg.config.proactiveVideo)
       if (msg.config.activeModel) root.activeModel = msg.config.activeModel
     } else if (ev === "interaction_status") {
       root.thinkingActive = (msg.status === "THINKING" || msg.status === "PROCESSING")
+    } else if (ev === "turn_complete" || ev === "interrupted") {
+      root.finishStreamingTurn()
     } else if (ev === "activity") {
-      root.activityBadge = String(msg.badge || "")
-      root.activityText = String(msg.text || "")
-      activityHideTimer.restart()
+      root.pushTranscriptEvent(msg.role || "assistant", msg.badge || "", msg.text || "")
     } else if (ev === "agents_snapshot" && msg.agents) {
       root.agentsList = msg.agents
     } else if (ev === "agent_update" && msg.agent) {
@@ -187,26 +279,29 @@ Item {
       else copy.unshift(updated)
       root.agentsList = copy.slice(0, 30)
       if (updated.status === "completed" || updated.status === "failed") {
-        root.activityBadge = String(updated.status).toUpperCase()
-        root.activityText = (updated.modelLabel || updated.model) + ": " + String(updated.prompt || "")
-        activityHideTimer.restart()
+        root.pushTranscriptEvent("agent", String(updated.status).toUpperCase(), (updated.modelLabel || updated.model) + ": " + String(updated.prompt || ""))
       }
     } else if (ev === "tools_updated" && msg.tools) {
       root.toolsList = msg.tools
     } else if (ev === "error") {
-      root.activityBadge = "ERR"
-      root.activityText = String(msg.message || "Error")
-      activityHideTimer.restart()
+      root.pushTranscriptEvent("error", "ERR", String(msg.message || "Error"))
     }
+  }
+
+  ListModel {
+    id: transcriptModel
   }
 
   Timer {
     id: activityHideTimer
-    interval: 12000
+    interval: 26000
     repeat: false
     onTriggered: {
-      root.activityText = ""
-      root.activityBadge = ""
+      if (root.transcriptExpanded || !root.transcriptPinned || root.transcriptHovered || root.voiceSpeaking || root.streamActive) {
+        activityHideTimer.restart()
+        return
+      }
+      root.showTranscriptCard = false
     }
   }
 
@@ -473,6 +568,82 @@ Item {
                   }
                 }
               }
+
+              Text {
+                text: "PROACTIVE VISION & AUDIO"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+                color: Commons.Color.muted
+              }
+
+              RowLayout {
+                width: parent.width
+                spacing: Commons.Style.space(8)
+                Rectangle {
+                  Layout.fillWidth: true
+                  height: Commons.Style.space(28)
+                  radius: Math.max(4, root.panelRadius - 4)
+                  color: root.proactiveVideo ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.proactiveVideo ? "Proactive Video: ON" : "Proactive Video: OFF"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    color: root.proactiveVideo ? Commons.Color.background : root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      var nextVal = !root.proactiveVideo
+                      root.proactiveVideo = nextVal
+                      if (nextVal) root.proactiveAudio = true
+                      root.sendCtl({
+                        cmd: "set_live_config",
+                        config: {
+                          proactiveVideo: nextVal,
+                          proactiveAudio: nextVal ? true : root.proactiveAudio
+                        }
+                      })
+                    }
+                  }
+                }
+                Rectangle {
+                  Layout.fillWidth: true
+                  height: Commons.Style.space(28)
+                  radius: Math.max(4, root.panelRadius - 4)
+                  color: root.proactiveAudio ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.06)
+                  border.width: 1
+                  border.color: root.proactiveAudio ? Commons.Color.accent : root.surfaceBorder
+                  Text {
+                    anchors.centerIn: parent
+                    text: root.proactiveAudio ? "Proactive Audio: ON" : "Proactive Audio: OFF"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    color: root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      var nextVal = !root.proactiveAudio
+                      root.proactiveAudio = nextVal
+                      if (!nextVal) root.proactiveVideo = false
+                      root.sendCtl({
+                        cmd: "set_live_config",
+                        config: {
+                          proactiveAudio: nextVal,
+                          proactiveVideo: nextVal ? root.proactiveVideo : false
+                        }
+                      })
+                    }
+                  }
+                }
+              }
             }
           }
 
@@ -688,65 +859,279 @@ Item {
         }
       }
 
-      // 2. Transcript / Activity Pill above widget (wraps cleanly across full sentence)
-      TextMetrics {
-        id: transcriptMetrics
-        font.family: Commons.Style.font.family
-        font.pixelSize: Commons.Style.font.bodySmall
-        text: root.activityText
-      }
-
+      // 2. OpenGrokBot-style Auto-Scrolling Transcript Card with Automatic Chip
       Rectangle {
-        visible: root.activityText !== ""
+        id: transcriptCard
+        visible: root.showTranscriptCard && transcriptModel.count > 0
         anchors.right: parent.right
-        readonly property real contentW: Math.min(transcriptMetrics.width + 4, Commons.Style.space(340))
-        readonly property real badgeW: root.activityBadge !== "" ? (badgeTxt.implicitWidth + 18) : 0
-        width: Math.max(Commons.Style.space(160), badgeW + contentW + Commons.Style.space(26))
-        height: Math.max(Commons.Style.space(34), activityBodyTxt.implicitHeight + Commons.Style.space(16))
-        radius: Commons.Style.space(16)
+        width: Commons.Style.space(420)
+        readonly property real maxBodyH: root.transcriptExpanded ? Commons.Style.space(310) : Commons.Style.space(165)
+        height: Math.min(maxBodyH, Math.max(Commons.Style.space(66), transcriptCol.implicitHeight + Commons.Style.space(42)))
+        radius: root.panelRadius
         color: root.surfaceBg
         border.width: 1
-        border.color: root.surfaceBorder
+        border.color: root.voiceSpeaking ? Commons.Color.accent : root.surfaceBorder
 
-        Row {
-          id: badgeRow
-          anchors.centerIn: parent
-          spacing: Commons.Style.space(8)
-          Rectangle {
-            visible: root.activityBadge !== ""
-            width: badgeTxt.implicitWidth + 10
-            height: 18
-            radius: 9
-            color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
-            anchors.top: parent.top
-            anchors.topMargin: 1
-            Text {
-              id: badgeTxt
-              anchors.centerIn: parent
-              text: root.activityBadge
-              textFormat: Text.PlainText
-              font.family: Commons.Style.font.family
-              font.pixelSize: Commons.Style.font.caption
-              font.bold: true
+        HoverHandler {
+          onHoveredChanged: root.transcriptHovered = hovered
+        }
+
+        ColumnLayout {
+          anchors.fill: parent
+          anchors.margins: Commons.Style.space(10)
+          spacing: Commons.Style.space(6)
+
+          // Header strip with active speaker badge + Automatic Chips (Auto / Expand / Close)
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Commons.Style.space(6)
+
+            Rectangle {
+              height: 18
+              width: hdrBadgeLbl.implicitWidth + 12
+              radius: 9
+              color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20)
+              Text {
+                id: hdrBadgeLbl
+                anchors.centerIn: parent
+                text: root.activityBadge !== "" ? root.activityBadge : "TRANSCRIPT"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+                color: Commons.Color.accent
+              }
+            }
+
+            Rectangle {
+              visible: root.voiceSpeaking || root.streamActive
+              width: 7
+              height: 7
+              radius: 4
               color: Commons.Color.accent
+              SequentialAnimation on opacity {
+                running: root.voiceSpeaking || root.streamActive
+                loops: Animation.Infinite
+                NumberAnimation { from: 1.0; to: 0.3; duration: 480 }
+                NumberAnimation { from: 0.3; to: 1.0; duration: 480 }
+              }
+            }
+
+            Rectangle {
+              visible: root.screenSharing && root.proactiveVideo
+              height: 18
+              width: proTagLbl.implicitWidth + 10
+              radius: 9
+              color: Qt.rgba(34 / 255, 211 / 255, 238 / 255, 0.18)
+              Text {
+                id: proTagLbl
+                anchors.centerIn: parent
+                text: "PROACTIVE VISION"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: 9
+                font.bold: true
+                color: "#22d3ee"
+              }
+            }
+
+            Item { Layout.fillWidth: true }
+
+            // Automatic auto-scroll / jump-to-live chip
+            Rectangle {
+              height: 20
+              width: autoChipLbl.implicitWidth + 14
+              radius: 10
+              color: root.transcriptPinned
+                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
+                : Qt.rgba(56 / 255, 189 / 255, 248 / 255, 0.28)
+              border.width: 1
+              border.color: root.transcriptPinned ? Commons.Color.accent : "#38bdf8"
+              Text {
+                id: autoChipLbl
+                anchors.centerIn: parent
+                text: root.transcriptPinned ? "Auto" : "↓ Live"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+                color: root.transcriptPinned ? Commons.Color.accent : "#7dd3fc"
+              }
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  if (!root.transcriptPinned) {
+                    root.transcriptPinned = true
+                    root.scrollTranscriptToBottom()
+                  } else {
+                    root.transcriptPinned = false
+                  }
+                }
+              }
+            }
+
+            // Expand / Compact chip
+            Rectangle {
+              height: 20
+              width: expChipLbl.implicitWidth + 14
+              radius: 10
+              color: root.transcriptExpanded ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20) : Qt.rgba(1, 1, 1, 0.07)
+              Text {
+                id: expChipLbl
+                anchors.centerIn: parent
+                text: root.transcriptExpanded ? "Compact" : "Expand"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                color: root.surfaceText
+              }
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  root.transcriptExpanded = !root.transcriptExpanded
+                  if (root.transcriptPinned) Qt.callLater(root.scrollTranscriptToBottom)
+                }
+              }
+            }
+
+            // Clear chip
+            Rectangle {
+              visible: transcriptModel.count > 0
+              height: 20
+              width: clrChipLbl.implicitWidth + 12
+              radius: 10
+              color: clrChipHover.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.06)
+              Text {
+                id: clrChipLbl
+                anchors.centerIn: parent
+                text: "Clear"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                color: Commons.Color.muted
+              }
+              MouseArea {
+                id: clrChipHover
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.clearTranscript()
+              }
+            }
+
+            // Dismiss chip
+            Rectangle {
+              height: 20
+              width: 20
+              radius: 10
+              color: closeChipHover.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.06)
+              Text {
+                anchors.centerIn: parent
+                text: "✕"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                color: root.surfaceText
+              }
+              MouseArea {
+                id: closeChipHover
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.showTranscriptCard = false
+              }
             }
           }
-          Text {
-            id: activityBodyTxt
-            width: Math.min(transcriptMetrics.width + 4, Commons.Style.space(340))
-            text: root.activityText
-            textFormat: Text.PlainText
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.bodySmall
-            color: root.surfaceText
-            wrapMode: Text.WordWrap
-            maximumLineCount: 4
-            elide: Text.ElideLeft
+
+          // Scrollable conversation history
+          Flickable {
+            id: transcriptFlick
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            contentWidth: width
+            contentHeight: transcriptCol.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            ScrollBar.vertical: ScrollBar {
+              policy: transcriptFlick.contentHeight > transcriptFlick.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+            }
+
+            onContentYChanged: {
+              if (root._programmaticScroll) return
+              var dist = (contentHeight - height) - contentY
+              if (dist > 28 && contentHeight > height) {
+                root.transcriptPinned = false
+              } else if (dist <= 12) {
+                root.transcriptPinned = true
+              }
+            }
+            onContentHeightChanged: {
+              if (root.transcriptPinned) {
+                Qt.callLater(root.scrollTranscriptToBottom)
+              }
+            }
+            onHeightChanged: {
+              if (root.transcriptPinned) {
+                Qt.callLater(root.scrollTranscriptToBottom)
+              }
+            }
+
+            Column {
+              id: transcriptCol
+              width: transcriptFlick.width
+              spacing: Commons.Style.space(6)
+
+              Repeater {
+                model: transcriptModel
+                delegate: Row {
+                  id: turnRow
+                  required property string role
+                  required property string badge
+                  required property string entryText
+                  required property bool streaming
+                  width: transcriptCol.width
+                  spacing: Commons.Style.space(8)
+
+                  Rectangle {
+                    visible: turnRow.badge !== ""
+                    width: turnBadgeLbl.implicitWidth + 10
+                    height: 17
+                    radius: 8
+                    anchors.top: parent.top
+                    anchors.topMargin: 2
+                    color: turnRow.role === "user"
+                      ? Qt.rgba(148 / 255, 163 / 255, 184 / 255, 0.22)
+                      : turnRow.role === "error"
+                        ? Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.25)
+                        : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
+                    Text {
+                      id: turnBadgeLbl
+                      anchors.centerIn: parent
+                      text: turnRow.badge
+                      textFormat: Text.PlainText
+                      font.family: Commons.Style.font.family
+                      font.pixelSize: 9
+                      font.bold: true
+                      color: turnRow.role === "user" ? Commons.Color.muted : (turnRow.role === "error" ? "#fca5a5" : Commons.Color.accent)
+                    }
+                  }
+
+                  Text {
+                    width: Math.max(40, transcriptCol.width - (turnRow.badge !== "" ? (turnBadgeLbl.implicitWidth + 24) : 4))
+                    text: turnRow.streaming ? (turnRow.entryText + " ▋") : turnRow.entryText
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    color: turnRow.role === "user" ? Commons.Color.muted : root.surfaceText
+                    wrapMode: Text.WordWrap
+                  }
+                }
+              }
+            }
           }
-        }
-        MouseArea {
-          anchors.fill: parent
-          onClicked: root.activityText = ""
         }
       }
 
@@ -883,12 +1268,23 @@ Item {
                   text: (root.voiceConnected ? root.activeModel : root.configuredModel)
                           .replace("gemini-", "")
                           .replace("-flash-live-preview", "") +
+                        (root.screenSharing && root.proactiveVideo ? " · Vision" : "") +
                         (root.runningAgentCount > 0 ? " · " + root.runningAgentCount + " agt" : "")
                   textFormat: Text.PlainText
                   font.family: Commons.Style.font.family
                   font.pixelSize: Commons.Style.font.caption
                   font.bold: true
                   color: Commons.Color.accent
+                }
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: {
+                    if (transcriptModel.count > 0) {
+                      root.showTranscriptCard = !root.showTranscriptCard
+                      if (root.showTranscriptCard && root.transcriptPinned) Qt.callLater(root.scrollTranscriptToBottom)
+                    }
+                  }
                 }
               }
               Rectangle {

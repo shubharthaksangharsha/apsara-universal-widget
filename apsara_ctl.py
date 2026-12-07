@@ -10,6 +10,7 @@ Drives `ApsaraWidget.qml` via newline-delimited JSON over stdin/stdout AND expos
 from __future__ import annotations
 
 import base64
+from collections import deque
 import hashlib
 import http.client
 import json
@@ -194,6 +195,45 @@ def pcm16_rms_level(pcm_bytes: bytes) -> float:
     return round(min(1.0, rms * 3.8), 3)
 
 
+def ppm_diff_ratio(prev_ppm: bytes | None, curr_ppm: bytes) -> float:
+    """Fast stdlib visual change ratio across 0.05-scale P6 PPM thumbnails."""
+    if not curr_ppm:
+        return 0.0
+    if not prev_ppm or len(prev_ppm) != len(curr_ppm):
+        return 1.0
+
+    def _pixel_offset(buf: bytes) -> int:
+        # P6 header has 3 whitespace/newline tokens before raw RGB bytes (skip comments)
+        idx = 0
+        fields = 0
+        n = len(buf)
+        while idx < n and fields < 4:
+            while idx < n and buf[idx] in (9, 10, 13, 32):
+                idx += 1
+            if idx < n and buf[idx] == 35:  # '#'
+                while idx < n and buf[idx] != 10:
+                    idx += 1
+                continue
+            start = idx
+            while idx < n and buf[idx] not in (9, 10, 13, 32):
+                idx += 1
+            if idx > start:
+                fields += 1
+        return min(n, idx + 1)
+
+    off = _pixel_offset(curr_ppm)
+    if off != _pixel_offset(prev_ppm) or off >= len(curr_ppm):
+        return 1.0
+
+    changed = 0
+    sampled = 0
+    for i in range(off, len(curr_ppm), 3):
+        sampled += 1
+        if abs(curr_ppm[i] - prev_ppm[i]) > 18:
+            changed += 1
+    return (changed / sampled) if sampled else 0.0
+
+
 def emit(obj: dict) -> None:
     try:
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
@@ -209,15 +249,22 @@ class ApsaraDaemon:
         self.muted = False
         self.screen_sharing = False
         self.screen_resolution = "1920x1080"
+        self.proactive_video = True
         self.ws: SimpleWebSocket | None = None
         self.rec_proc: subprocess.Popen | None = None
         self.play_proc: subprocess.Popen | None = None
         self.play_lock = threading.Lock()
+        self.play_queue: deque[tuple[int, bytes]] = deque()
+        self.play_event = threading.Event()
+        self.play_gen = 0
         self.aec_module_id: str | None = None
         self.aec_source_name: str | None = None
         self.last_mic_emit = 0.0
         self.last_spk_emit = 0.0
         self.speaking_until = 0.0
+        self.suppress_audio_until = 0.0
+        self._last_screen_thumb: bytes | None = None
+        self._last_screen_sent = 0.0
 
     def _ensure_aec_source(self) -> str | None:
         if self.aec_source_name:
@@ -275,7 +322,7 @@ class ApsaraDaemon:
                 "--rate=24000",
                 "--channels=1",
                 "--raw",
-                "--latency-msec=60",
+                "--latency-msec=25",
                 "--property=media.name=Apsara Voice",
             ]
             if self.aec_module_id:
@@ -290,41 +337,109 @@ class ApsaraDaemon:
 
     def _stop_playback(self) -> None:
         with self.play_lock:
-            if self.play_proc:
-                try:
-                    if self.play_proc.stdin:
-                        self.play_proc.stdin.close()
-                except Exception:
-                    pass
-                try:
-                    self.play_proc.terminate()
-                    self.play_proc.wait(timeout=0.5)
-                except Exception:
-                    try:
-                        self.play_proc.kill()
-                    except Exception:
-                        pass
-                self.play_proc = None
+            self.play_gen += 1
+            self.play_queue.clear()
+            self.speaking_until = 0.0
+            self.play_event.set()
+            proc = self.play_proc
+            self.play_proc = None
+        if proc:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=0.15)
+            except Exception:
+                pass
+        emit({"event": "audio_level", "speaking": False, "level": 0.0})
 
     def _write_playback_audio(self, pcm_bytes: bytes) -> None:
-        self.speaking_until = time.monotonic() + 0.45
-        lvl = pcm16_rms_level(pcm_bytes)
-        now = time.monotonic()
-        if now - self.last_spk_emit > 0.05:
-            self.last_spk_emit = now
-            emit({"event": "audio_level", "speaking": True, "level": lvl})
-
+        if not self.voice_active or not pcm_bytes:
+            return
+        if time.monotonic() < self.suppress_audio_until:
+            return
+        # Slice incoming bursts into 30ms frames (1440 B @ 24kHz 16-bit mono) for <65ms barge-in cutoff
+        frame_size = 1440
         with self.play_lock:
             if not self.voice_active:
                 return
-            if not self.play_proc or self.play_proc.poll() is not None:
-                self.play_proc = self._start_playback()
-            if self.play_proc and self.play_proc.stdin:
+            gen = self.play_gen
+            for i in range(0, len(pcm_bytes), frame_size):
+                self.play_queue.append((gen, pcm_bytes[i : i + frame_size]))
+            self.speaking_until = max(self.speaking_until, time.monotonic() + 0.3)
+            self.play_event.set()
+
+    def _playback_worker(self) -> None:
+        next_frame_ts = 0.0
+        active_gen = -1
+        was_speaking = False
+        while self.voice_active:
+            item = None
+            with self.play_lock:
+                if self.play_queue:
+                    item = self.play_queue.popleft()
+                else:
+                    self.play_event.clear()
+
+            if item is None:
+                now = time.monotonic()
+                if was_speaking and now > self.speaking_until + 0.12:
+                    was_speaking = False
+                    emit({"event": "audio_level", "speaking": False, "level": 0.0})
+                    if self.voice_active:
+                        emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
+                self.play_event.wait(timeout=0.04)
+                continue
+
+            gen, frame = item
+            if gen != self.play_gen:
+                continue
+
+            if gen != active_gen:
+                active_gen = gen
+                next_frame_ts = time.monotonic()
+
+            frame_sec = max(0.01, len(frame) / 48000.0)
+            now = time.monotonic()
+            ahead = next_frame_ts - now
+            if ahead > 0.065:
+                end_sleep = now + (ahead - 0.045)
+                while self.voice_active and self.play_gen == gen and time.monotonic() < end_sleep:
+                    time.sleep(0.012)
+                if not self.voice_active or self.play_gen != gen:
+                    continue
+
+            with self.play_lock:
+                if not self.voice_active or self.play_gen != gen:
+                    continue
+                if not self.play_proc or self.play_proc.poll() is not None:
+                    self.play_proc = self._start_playback()
+                proc = self.play_proc
+                if not proc or not proc.stdin:
+                    continue
                 try:
-                    self.play_proc.stdin.write(pcm_bytes)
-                    self.play_proc.stdin.flush()
+                    proc.stdin.write(frame)
+                    proc.stdin.flush()
                 except Exception:
                     self.play_proc = None
+                    continue
+
+            now = time.monotonic()
+            if next_frame_ts < now - 0.15:
+                next_frame_ts = now
+            next_frame_ts += frame_sec
+            was_speaking = True
+            self.speaking_until = max(self.speaking_until, now + 0.22)
+            lvl = pcm16_rms_level(frame)
+            if now - self.last_spk_emit > 0.045:
+                self.last_spk_emit = now
+                emit({"event": "audio_level", "speaking": True, "level": lvl})
 
     def start_voice(self) -> None:
         if self.voice_active:
@@ -335,6 +450,7 @@ class ApsaraDaemon:
             return
 
         self.voice_active = True
+        self.suppress_audio_until = 0.0
         emit({"event": "voice_state", "connected": False, "connecting": True, "statusText": "Connecting..."})
 
         try:
@@ -345,6 +461,7 @@ class ApsaraDaemon:
             emit({"event": "error", "message": f"WebSocket connect failed: {exc}"})
             return
 
+        threading.Thread(target=self._playback_worker, daemon=True).start()
         threading.Thread(target=self._ws_read_loop, daemon=True).start()
         threading.Thread(target=self._mic_loop, daemon=True).start()
         threading.Thread(target=self._screen_loop, daemon=True).start()
@@ -396,13 +513,28 @@ class ApsaraDaemon:
                         break
 
                 elif mtype == "live_ready":
-                    emit({"event": "live_ready", "model": msg.get("model"), "config": msg.get("config")})
+                    cfg = msg.get("config") or {}
+                    if "proactiveVideo" in cfg:
+                        self.proactive_video = bool(cfg.get("proactiveVideo"))
+                    emit({"event": "live_ready", "model": msg.get("model"), "config": cfg})
 
                 elif mtype == "live_config":
-                    emit({"event": "live_config", "config": msg.get("config"), "models": msg.get("models"), "voices": msg.get("voices")})
+                    cfg = msg.get("config") or {}
+                    if "proactiveVideo" in cfg:
+                        self.proactive_video = bool(cfg.get("proactiveVideo"))
+                    emit({"event": "live_config", "config": cfg, "models": msg.get("models"), "voices": msg.get("voices")})
 
                 elif mtype == "gemini_message":
                     data = msg.get("data") or {}
+                    sc = data.get("serverContent") or {}
+                    if sc.get("interrupted"):
+                        self.suppress_audio_until = 0.0
+                        self._stop_playback()
+                        emit({"event": "interrupted"})
+                        emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
+                    if sc.get("turnComplete"):
+                        self.suppress_audio_until = 0.0
+                        emit({"event": "turn_complete"})
                     b64 = data.get("data")
                     if b64:
                         try:
@@ -410,21 +542,24 @@ class ApsaraDaemon:
                             self._write_playback_audio(pcm)
                         except Exception:
                             pass
-                    sc = data.get("serverContent") or {}
-                    if sc.get("interrupted"):
-                        self._stop_playback()
-                        emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
-                    if sc.get("turnComplete"):
-                        emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
 
                 elif mtype == "interrupted":
+                    self.suppress_audio_until = 0.0
                     self._stop_playback()
+                    emit({"event": "interrupted"})
                     emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
 
                 elif mtype == "turn_complete":
-                    emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
+                    self.suppress_audio_until = 0.0
+                    emit({"event": "turn_complete"})
+                    with self.play_lock:
+                        draining = bool(self.play_queue)
+                    if not draining and time.monotonic() > self.speaking_until:
+                        emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
 
                 elif mtype == "transcript":
+                    if msg.get("role") == "user":
+                        self.suppress_audio_until = 0.0
                     emit({"event": "activity", "role": msg.get("role", "assistant"), "badge": "YOU" if msg.get("role") == "user" else "APSARA", "text": msg.get("text", "")})
 
                 elif mtype == "thought":
@@ -470,7 +605,7 @@ class ApsaraDaemon:
             "--rate=16000",
             "--channels=1",
             "--raw",
-            "--latency-msec=64",
+            "--latency-msec=32",
         ]
         if source_name:
             cmd.extend(["--device", source_name])
@@ -481,20 +616,44 @@ class ApsaraDaemon:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
-            chunk_bytes = 2048  # 64ms @ 16kHz 16-bit mono
+            chunk_bytes = 1024  # 32ms @ 16kHz 16-bit mono for fast barge-in
+            speech_streak = 0
+            barge_thresh = 0.16 if source_name else 0.52
+            req_streak = 2 if source_name else 4
             while self.voice_active and self.rec_proc and self.rec_proc.stdout:
                 data = self.rec_proc.stdout.read(chunk_bytes)
                 if not data:
                     break
                 if self.muted:
+                    speech_streak = 0
                     continue
+                lvl = pcm16_rms_level(data)
+                now = time.monotonic()
+                with self.play_lock:
+                    is_speaking_now = now < self.speaking_until or bool(self.play_queue)
+                if is_speaking_now and lvl >= barge_thresh:
+                    speech_streak += 1
+                    if speech_streak >= req_streak:
+                        speech_streak = 0
+                        self.suppress_audio_until = now + 0.65
+                        self._stop_playback()
+                        emit({
+                            "event": "voice_state",
+                            "connected": True,
+                            "listening": True,
+                            "speaking": False,
+                            "statusText": "Listening...",
+                        })
+                        if self.ws and not self.ws.closed:
+                            self.ws.send_json({"type": "interrupt"})
+                else:
+                    speech_streak = 0
                 if self.ws and not self.ws.closed:
                     b64 = base64.b64encode(data).decode("ascii")
                     self.ws.send_json({"type": "audio", "data": b64})
-                now = time.monotonic()
                 if now > self.speaking_until and now - self.last_mic_emit > 0.06:
                     self.last_mic_emit = now
-                    emit({"event": "audio_level", "speaking": False, "level": pcm16_rms_level(data)})
+                    emit({"event": "audio_level", "speaking": False, "level": lvl})
         except Exception:
             pass
 
@@ -502,29 +661,65 @@ class ApsaraDaemon:
         if not shutil.which("grim"):
             return
         while self.voice_active:
-            if self.screen_sharing and self.ws and not self.ws.closed:
+            if not self.screen_sharing or not self.ws or self.ws.closed:
+                self._last_screen_thumb = None
+                self._last_screen_sent = 0.0
+                time.sleep(0.35)
+                continue
+
+            now = time.monotonic()
+            mon_args: list[str] = []
+            try:
+                mon_raw = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=0.6)
+                mons = json.loads(mon_raw)
+                focused = next((m for m in mons if m.get("focused")), None)
+                if focused and focused.get("name"):
+                    mon_args = ["-o", focused["name"]]
+            except Exception:
+                pass
+
+            should_send = not self.proactive_video
+            diff = 1.0
+            thumb = None
+
+            if self.proactive_video:
                 try:
-                    # Capture active monitor quickly via hyprctl + grim when available
-                    cmd = ["grim", "-t", "jpeg", "-q", "70"]
-                    try:
-                        mon_raw = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=0.6)
-                        mons = json.loads(mon_raw)
-                        focused = next((m for m in mons if m.get("focused")), None)
-                        if focused and focused.get("name"):
-                            cmd.extend(["-o", focused["name"]])
-                    except Exception:
-                        pass
-                    cmd.append("-")
-                    img = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2.0)
+                    thumb = subprocess.check_output(
+                        ["grim", "-t", "ppm", "-s", "0.05", *mon_args, "-"],
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                    )
+                    diff = ppm_diff_ratio(self._last_screen_thumb, thumb)
+                    elapsed = now - self._last_screen_sent
+                    should_send = (
+                        self._last_screen_thumb is None
+                        or (diff >= 0.025 and elapsed >= 1.8)
+                        or elapsed >= 12.0
+                    )
+                except Exception:
+                    # Fallback interval if ppm scaling fails on an exotic output
+                    should_send = (now - self._last_screen_sent) >= 2.2
+
+            if should_send:
+                try:
+                    img = subprocess.check_output(
+                        ["grim", "-t", "jpeg", "-q", "72", *mon_args, "-"],
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                    )
                     if img and self.ws and not self.ws.closed:
                         self.ws.send_json({
                             "type": "video",
                             "data": base64.b64encode(img).decode("ascii"),
                             "mimeType": "image/jpeg",
                         })
+                        if thumb is not None:
+                            self._last_screen_thumb = thumb
+                        self._last_screen_sent = time.monotonic()
                 except Exception:
                     pass
-            time.sleep(1.2)
+
+            time.sleep(0.75 if self.proactive_video else 1.2)
 
     def refresh_snapshot(self) -> None:
         health = http_json("GET", "/health")
