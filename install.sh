@@ -129,11 +129,10 @@ EOF
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  systemctl --user enable apsara-widget-backend.service >/dev/null 2>&1 || true
-  systemctl --user restart apsara-widget-backend.service >/dev/null 2>&1 || systemctl --user start apsara-widget-backend.service >/dev/null 2>&1 || true
+  # Keep both background Apsara services opt-in (disabled/stopped on install & boot)
+  systemctl --user disable --now apsara-widget-backend.service >/dev/null 2>&1 || true
   if [[ -f "$KWS_DIR/kws.py" ]]; then
-    systemctl --user enable apsara-wakeword.service >/dev/null 2>&1 || true
-    systemctl --user restart apsara-wakeword.service >/dev/null 2>&1 || systemctl --user start apsara-wakeword.service >/dev/null 2>&1 || true
+    systemctl --user disable --now apsara-wakeword.service >/dev/null 2>&1 || true
   fi
 fi
 
