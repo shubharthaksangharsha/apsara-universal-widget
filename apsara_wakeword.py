@@ -14,7 +14,6 @@ active so there is no microphone contention or self-triggering.
 from __future__ import annotations
 
 import argparse
-from collections import deque
 import http.client
 import json
 import os
@@ -37,7 +36,7 @@ KWS_REPO_DIR = Path(
 if str(KWS_REPO_DIR) not in sys.path:
     sys.path.insert(0, str(KWS_REPO_DIR))
 
-from kws import SAMPLE_RATE, _load_keywords, _play_wake_sound, _score_keywords, load_model  # noqa: E402
+from kws import SAMPLE_RATE, _load_keywords, _play_wake_sound, _score_keywords, load_model, select_device  # noqa: E402
 from model import PhonemeKWS  # noqa: E402
 from phonemes import ids_to_phonemes, parse_phoneme_string  # noqa: E402
 
@@ -289,7 +288,7 @@ def score_wav_file(wav_path: Path, threshold: float = 0.65, cpu: bool = False) -
     import soundfile as sf
     import torchaudio
 
-    device = torch.device("cuda" if torch.cuda.is_available() and not cpu else "cpu")
+    device = select_device(force_cpu=cpu)
     ckpt = resolve_checkpoint()
     model = load_model(ckpt, device)
     kw_path = ensure_keyword_file(model, device)
@@ -344,7 +343,7 @@ def score_wav_file(wav_path: Path, threshold: float = 0.65, cpu: bool = False) -
 
 
 def run_daemon(cpu: bool = False) -> int:
-    device = torch.device("cuda" if torch.cuda.is_available() and not cpu else "cpu")
+    device = select_device(force_cpu=cpu)
     ckpt = resolve_checkpoint()
     model = load_model(ckpt, device)
     kw_path = ensure_keyword_file(model, device)
@@ -356,7 +355,7 @@ def run_daemon(cpu: bool = False) -> int:
 
     cfg = load_config()
     cfg_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.is_file() else 0.0
-    ring: deque[float] = deque([0.0] * win_samples, maxlen=win_samples)
+    ring = np.zeros(win_samples, dtype=np.float32)  # numpy ring buffer (no per-hop python list churn)
     hits = 0
     last_trigger = 0.0
     holdoff_until = 0.0
@@ -422,7 +421,7 @@ def run_daemon(cpu: bool = False) -> int:
             if not cfg["enabled"] or voice_busy or now < holdoff_until:
                 if rec_proc is not None:
                     stop_rec()
-                    ring.extend([0.0] * win_samples)
+                    ring[:] = 0.0
                     hits = 0
                 reason = "disabled" if not cfg["enabled"] else ("voice_active" if voice_busy else "cooldown")
                 if now - last_status_write >= 0.8:
@@ -459,7 +458,7 @@ def run_daemon(cpu: bool = False) -> int:
                     )
                     time.sleep(2.0)
                     continue
-                ring.extend([0.0] * win_samples)
+                ring[:] = 0.0
                 hits = 0
 
             raw = rec_proc.stdout.read(hop_bytes)
@@ -469,9 +468,10 @@ def run_daemon(cpu: bool = False) -> int:
                 continue
 
             samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-            ring.extend(samples.tolist())
+            ring[:-hop_samples] = ring[hop_samples:]
+            ring[-hop_samples:] = samples
 
-            buf = np.asarray(ring, dtype=np.float32)
+            buf = ring
             rms = float(np.sqrt(np.mean(buf * buf)))
             if rms < cfg["minRms"]:
                 hits = 0
@@ -493,7 +493,7 @@ def run_daemon(cpu: bool = False) -> int:
                     last_trigger_at = time.time()
                     last_trigger_score = round(prob, 4)
                     hits = 0
-                    ring.extend([0.0] * win_samples)
+                    ring[:] = 0.0
                     holdoff_until = now + max(2.2, cfg["cooldown"])
 
                     sound_path = resolve_sound_path(cfg["sound"])
@@ -552,7 +552,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.enroll:
-        device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
+        device = select_device(force_cpu=args.cpu)
         model = load_model(resolve_checkpoint(), device)
         kw_path = ensure_keyword_file(model, device, force=True)
         print(json.dumps({"ok": True, "keyword": "Apsara", "path": str(kw_path)}))
