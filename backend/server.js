@@ -1116,8 +1116,11 @@ app.post('/api/email-image', async (req, res) => {
 });
 
 // HTTP server
-const server = app.listen(PORT, () => {
-  debugLog(`🚀 Apsara Live Backend running on port ${PORT} (primary: ${serverLiveConfig.model})`);
+// Bind to loopback by default so the backend (and its Gemini key) isn't reachable from the LAN.
+// Set HOST=0.0.0.0 to expose it on the network again.
+const HOST = process.env.HOST || '127.0.0.1';
+const server = app.listen(PORT, HOST, () => {
+  debugLog(`🚀 Apsara Live Backend running on ${HOST}:${PORT} (primary: ${serverLiveConfig.model})`);
 });
 
 // Upgrade HTTP connection to WebSocket
