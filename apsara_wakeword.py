@@ -222,6 +222,42 @@ def is_voice_active(last_http_check: list[float], cached_http_state: list[bool])
     return cached_http_state[0]
 
 
+class VoiceActiveMonitor:
+    """Runs the is_voice_active() checks (flag files + blocking HTTP /health) in a daemon thread.
+
+    The audio loop only reads the latest cached boolean, so a slow or hung backend
+    (HTTP timeout up to 0.6 s) can never stall microphone processing.
+    """
+
+    def __init__(self, interval: float = 0.25) -> None:
+        self._interval = interval
+        self._state = False
+        self._last_http_check = [0.0]
+        self._cached_http_state = [False]
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="voice-active-monitor", daemon=True)
+
+    def start(self) -> None:
+        # One synchronous check so the initial state is correct; later checks run in the thread.
+        try:
+            self._state = is_voice_active(self._last_http_check, self._cached_http_state)
+        except Exception:
+            pass
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set() and not _STOP_REQUESTED:
+            try:
+                self._state = is_voice_active(self._last_http_check, self._cached_http_state)
+            except Exception:
+                pass
+            self._stop.wait(self._interval)
+
+    @property
+    def active(self) -> bool:
+        return self._state
+
+
 def trigger_widget_open(auto_start_voice: bool = True, wake_greeting: bool = True) -> None:
     payload = json.dumps({
         "voice": bool(auto_start_voice),
@@ -362,8 +398,16 @@ def run_daemon(cpu: bool = False) -> int:
     last_trigger_at: float | None = None
     last_trigger_score: float | None = None
     last_score = 0.0
-    last_http_check = [0.0]
-    cached_http_state = [False]
+    voice_monitor = VoiceActiveMonitor()
+    voice_monitor.start()
+
+    # Warm up CUDA/cuDNN kernels now so the first real speech window is not slow (cold call ~0.4-0.8 s).
+    t_warm = time.perf_counter()
+    with torch.inference_mode():
+        _score_keywords(model, torch.full((1, win_samples), 0.05, device=device), kws, device)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    print(f"[apsara-wakeword] model warm-up: {(time.perf_counter() - t_warm) * 1000.0:.0f} ms", flush=True)
 
     rec_proc: subprocess.Popen | None = None
     last_status_write = 0.0
@@ -415,7 +459,7 @@ def run_daemon(cpu: bool = False) -> int:
                     flush=True,
                 )
 
-            voice_busy = is_voice_active(last_http_check, cached_http_state)
+            voice_busy = voice_monitor.active
             now = time.monotonic()
 
             if not cfg["enabled"] or voice_busy or now < holdoff_until:
