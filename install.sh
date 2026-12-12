@@ -109,7 +109,7 @@ chmod +x "$REPO_DIR/apsara_wakeword.py"
 
 cat >"$SYSTEMD_DIR/apsara-wakeword.service" <<EOF
 [Unit]
-Description=Apsara Local Wake-Word Detector ("Apsara")
+Description=Apsara Local Wake-Word Detector ("Apsara") - Silero VAD primary, adaptive RMS fallback, GPU PhonemeKWS
 After=pipewire.service pipewire-pulse.service apsara-widget-backend.service
 Wants=apsara-widget-backend.service
 
@@ -119,7 +119,22 @@ WorkingDirectory=$REPO_DIR
 Environment=PATH=/usr/share/omarchy/bin:$BIN_DIR:/usr/local/bin:/usr/bin:/bin
 Environment=OMARCHY_PATH=/usr/share/omarchy
 Environment=APSARA_KWS_DIR=$KWS_DIR
+Environment=CUDA_VISIBLE_DEVICES=0
+Environment=APSARA_CPU_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:32
+Environment=PYTHONUNBUFFERED=1
+Environment=APSARA_GATE_MODE=vad_rms_fallback
+Environment=APSARA_VAD_THRESHOLD=0.5
+Environment=APSARA_MIN_RMS_FLOOR=0.003
+Environment=APSARA_SNR_RATIO=3.0
 ExecStart=$KWS_PY $REPO_DIR/apsara_wakeword.py
+Nice=5
+MemoryHigh=1500M
+MemoryMax=2G
 Restart=on-failure
 RestartSec=3
 

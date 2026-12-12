@@ -77,6 +77,21 @@ omarchy restart shell
 apsara-widget electron      # Launches borderless floating Electron widget
 ```
 
+## Wake word ("Apsara")
+
+`apsara-wakeword.service` runs `apsara_wakeword.py`: a lean GPU daemon (`~/apsara-kws` PhonemeKWS on CUDA, `torch.inference_mode`, 1 CPU thread) fronted by **Silero VAD** (ONNX, 1 thread) as the primary speech gate. The adaptive RMS `NoiseGate` is the fallback if Silero cannot be loaded (gate mode `vad_rms_fallback`, override with `APSARA_GATE_MODE=vad_plus_rms|vad_only|rms_only`); a tiny absolute RMS floor (`APSARA_MIN_RMS_FLOOR=0.003`) applies in every mode. On detection it plays the wake sound and runs `apsara-widget open` (voice + greeting).
+
+**On/Off toggle:** the **Wake Word: ON/OFF** chip in the widget's wake-word settings (native overlay and React/Electron UI), or from a shell:
+
+```bash
+apsara-widget api wakeword set '{"enabled": false}'   # stops mic capture immediately (parecord released)
+apsara-widget api wakeword set '{"enabled": true}'    # resumes listening within ~1 s
+apsara-widget wakeword-stop | wakeword-start          # stop / start the whole service
+apsara-widget wakeword-logs                           # journalctl --user -u apsara-wakeword -f
+```
+
+Offline check through the exact daemon path: `apsara_wakeword.py --stream-wav clip.wav [--threshold 0.65 --patience 2 --gate-mode vad_rms_fallback]`.
+
 ## Keyboard & Controls
 
 | Keys / Control | Action |

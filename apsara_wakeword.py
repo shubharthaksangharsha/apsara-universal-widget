@@ -13,10 +13,24 @@ active so there is no microphone contention or self-triggering.
 
 from __future__ import annotations
 
+import os
+
+# Lean-memory defaults (the systemd unit sets the same values); must be set before numpy/torch are imported.
+for _k, _v in (
+    ("OMP_NUM_THREADS", "1"),
+    ("MKL_NUM_THREADS", "1"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+    ("APSARA_CPU_THREADS", "1"),
+    ("MALLOC_ARENA_MAX", "2"),
+    ("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:32"),
+    ("PYTHONUNBUFFERED", "1"),
+):
+    os.environ.setdefault(_k, _v)
+
 import argparse
+import gc
 import http.client
 import json
-import os
 from pathlib import Path
 import shutil
 import signal
@@ -36,7 +50,19 @@ KWS_REPO_DIR = Path(
 if str(KWS_REPO_DIR) not in sys.path:
     sys.path.insert(0, str(KWS_REPO_DIR))
 
-from kws import SAMPLE_RATE, _load_keywords, _play_wake_sound, _score_keywords, load_model, select_device  # noqa: E402
+from kws import (  # noqa: E402
+    DEFAULT_VAD_THRESHOLD,
+    GATE_MODES,
+    MIN_RMS_FLOOR,
+    SAMPLE_RATE,
+    SNR_RATIO,
+    _load_keywords,
+    _play_wake_sound,
+    _score_keywords,
+    build_speech_gate,
+    load_model,
+    select_device,
+)
 from model import PhonemeKWS  # noqa: E402
 from phonemes import ids_to_phonemes, parse_phoneme_string  # noqa: E402
 
@@ -66,6 +92,8 @@ DEFAULT_CONFIG = {
     "wakeGreeting": True,
 }
 
+WAKE_GATE_MODES = ("vad_rms_fallback",) + tuple(GATE_MODES)
+
 _STOP_REQUESTED = False
 
 
@@ -93,9 +121,10 @@ def resolve_checkpoint() -> Path:
 
 
 def ensure_keyword_file(model: PhonemeKWS, device: torch.device, force: bool = False) -> Path:
-    repo_kw = KWS_REPO_DIR / "apsara.kw"
-    if not force and repo_kw.is_file():
-        return repo_kw
+    if not force:
+        for repo_kw in (KWS_REPO_DIR / "keywords" / "apsara.kw", KWS_REPO_DIR / "apsara.kw"):
+            if repo_kw.is_file():
+                return repo_kw
     if not force and LOCAL_KW_PATH.is_file():
         return LOCAL_KW_PATH
 
@@ -128,6 +157,15 @@ def resolve_sound_path(sound_name: str) -> Path | None:
     return None
 
 
+def _env_float(name: str, default, lo: float, hi: float) -> float:
+    raw = os.environ.get(name)
+    try:
+        val = float(raw) if raw not in (None, "") else float(default)
+    except Exception:
+        val = float(default)
+    return max(lo, min(hi, val))
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     try:
@@ -157,6 +195,17 @@ def load_config() -> dict:
         cfg["minRms"] = 0.004
     cfg["autoStartVoice"] = bool(cfg.get("autoStartVoice", True))
     cfg["wakeGreeting"] = bool(cfg.get("wakeGreeting", True))
+    # Front-end speech gate (Silero VAD first, adaptive RMS NoiseGate as fallback / safety net).
+    # vad_rms_fallback (default): Silero VAD is the primary gate; the adaptive RMS NoiseGate takes over only
+    # when Silero cannot be loaded. A tiny absolute RMS floor (minRmsFloor) still applies in every mode.
+    mode = str(os.environ.get("APSARA_GATE_MODE", cfg.get("gateMode", "vad_rms_fallback")))
+    cfg["gateMode"] = mode if mode in WAKE_GATE_MODES else "vad_rms_fallback"
+    cfg["vadThreshold"] = _env_float("APSARA_VAD_THRESHOLD", cfg.get("vadThreshold", DEFAULT_VAD_THRESHOLD), 0.1, 0.95)
+    cfg["minRmsFloor"] = _env_float("APSARA_MIN_RMS_FLOOR", cfg.get("minRmsFloor", MIN_RMS_FLOOR), 0.0005, 0.05)
+    cfg["snrRatio"] = _env_float("APSARA_SNR_RATIO", cfg.get("snrRatio", SNR_RATIO), 1.0, 10.0)
+    # APSARA_THRESHOLD / APSARA_PATIENCE let the unit pin the detection operating point.
+    cfg["threshold"] = _env_float("APSARA_THRESHOLD", cfg["threshold"], 0.35, 0.95)
+    cfg["patience"] = int(_env_float("APSARA_PATIENCE", cfg["patience"], 1, 6))
     return cfg
 
 
@@ -378,35 +427,146 @@ def score_wav_file(wav_path: Path, threshold: float = 0.65, cpu: bool = False) -
     }
 
 
+class WakeDetector:
+    """Streaming detector: SpeechGate (Silero VAD + adaptive RMS) -> GPU PhonemeKWS scoring -> patience.
+
+    The VAD runs on 1 CPU thread (~0.2 ms / 32 ms chunk); the GPU model only runs on windows the gate lets
+    through, so the GPU sits idle during silence/noise. All scoring happens under torch.inference_mode().
+    """
+
+    def __init__(self, model, kws, device, cfg: dict) -> None:
+        self.model, self.kws, self.device = model, kws, device
+        self.win = int(1.6 * SAMPLE_RATE)
+        self.hop = int(0.16 * SAMPLE_RATE)
+        self.ring = np.zeros(self.win, dtype=np.float32)
+        self.hits = 0
+        self.last_score = 0.0
+        self.scored = 0
+        self.apply_config(cfg, rebuild=True)
+
+    def apply_config(self, cfg: dict, rebuild: bool = False) -> None:
+        self.cfg = cfg
+        if rebuild or cfg["gateMode"] != getattr(self, "_gate_mode", None):
+            self._gate_mode = cfg["gateMode"]
+            # SpeechGate degrades to rms_only (adaptive NoiseGate) by itself if Silero fails to load.
+            base = "vad_only" if cfg["gateMode"] == "vad_rms_fallback" else cfg["gateMode"]
+            self.gate = build_speech_gate(base, cfg["vadThreshold"], cfg["minRmsFloor"], cfg["snrRatio"])
+        self.gate.noise_gate.min_rms_floor = cfg["minRmsFloor"]
+        self.gate.noise_gate.snr_ratio = cfg["snrRatio"]
+        if self.gate.vad is not None:
+            self.gate.vad.threshold = cfg["vadThreshold"]
+        self.score_min_rms = cfg["minRmsFloor"]
+        self.hits = 0
+
+    def reset(self) -> None:
+        self.ring[:] = 0.0
+        self.hits = 0
+        self.last_score = 0.0
+        self.gate.reset()
+
+    @torch.inference_mode()
+    def feed(self, samples: np.ndarray):
+        """Feed one hop of 16 kHz float32 audio. Returns (prob | None if gated, fired)."""
+        n = len(samples)
+        self.ring[:-n] = self.ring[n:]
+        self.ring[-n:] = samples
+        self.gate.push(samples)
+        rms = float(np.sqrt(np.mean(self.ring * self.ring)))
+        passed = self.gate.step(rms, self.win)
+        if passed and rms < self.cfg["minRmsFloor"]:  # absolute floor, also when Silero is the primary gate
+            passed = False
+            self.gate.stats["skipped"] += 1
+            self.gate.stats["rms_skip"] += 1
+        if not passed:
+            self.hits = 0
+            self.last_score = 0.0
+            return None, False
+        chunk = torch.from_numpy(self.ring).unsqueeze(0).to(self.device)
+        scores, _ = _score_keywords(self.model, chunk, self.kws, self.device, min_rms=self.score_min_rms)
+        prob = scores[0][1] if scores else 0.0
+        self.scored += 1
+        self.last_score = prob
+        self.hits = self.hits + 1 if prob >= self.cfg["threshold"] else 0
+        return prob, self.hits >= self.cfg["patience"]
+
+
+def _rss_mb() -> float:
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def stream_wav(wav_paths, cfg: dict, cpu: bool = False) -> dict:
+    """Offline check through the exact daemon code path (WakeDetector + SpeechGate + GPU model)."""
+    import soundfile as sf
+    import torchaudio
+
+    device = select_device(force_cpu=cpu)
+    model = load_model(resolve_checkpoint(), device)
+    kws = _load_keywords([ensure_keyword_file(model, device)], device)
+    det = WakeDetector(model, kws, device, cfg)
+    out = []
+    for path in wav_paths:
+        wav, sr = sf.read(str(path), dtype="float32")
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        if sr != SAMPLE_RATE:
+            wav = torchaudio.functional.resample(torch.from_numpy(wav), sr, SAMPLE_RATE).numpy()
+        wav = np.concatenate([wav, np.zeros(SAMPLE_RATE, dtype=np.float32)])  # 1 s trailing silence
+        det.reset()
+        det.gate.reset_stats()
+        peak, triggers, t_last = 0.0, [], -1e9
+        for i in range(0, len(wav) - det.hop + 1, det.hop):
+            t = (i + det.hop) / SAMPLE_RATE
+            prob, fired = det.feed(wav[i : i + det.hop])
+            if prob is not None:
+                peak = max(peak, prob)
+            if fired and t - t_last >= cfg["cooldown"]:
+                triggers.append(round(t, 2))
+                t_last = t
+                det.hits = 0
+        st = dict(det.gate.stats)
+        out.append({"file": Path(path).name, "triggers": triggers, "peak": round(peak, 4), "windows": st["windows"], "gated": st["skipped"]})
+    return {"device": str(device), "gate": det.gate.mode, "threshold": cfg["threshold"], "patience": cfg["patience"], "results": out}
+
+
 def run_daemon(cpu: bool = False) -> int:
     device = select_device(force_cpu=cpu)
     ckpt = resolve_checkpoint()
     model = load_model(ckpt, device)
+    for prm in model.parameters():
+        prm.requires_grad_(False)
     kw_path = ensure_keyword_file(model, device)
     kws = _load_keywords([kw_path], device)
 
-    win_samples = int(1.6 * SAMPLE_RATE)
-    hop_samples = int(0.16 * SAMPLE_RATE)
-    hop_bytes = hop_samples * 2  # s16le mono
-
     cfg = load_config()
     cfg_mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.is_file() else 0.0
-    ring = np.zeros(win_samples, dtype=np.float32)  # numpy ring buffer (no per-hop python list churn)
-    hits = 0
+    det = WakeDetector(model, kws, device, cfg)
+    hop_samples = det.hop
+    hop_bytes = hop_samples * 2  # s16le mono
     last_trigger = 0.0
     holdoff_until = 0.0
     last_trigger_at: float | None = None
     last_trigger_score: float | None = None
-    last_score = 0.0
     voice_monitor = VoiceActiveMonitor()
     voice_monitor.start()
 
-    # Warm up CUDA/cuDNN kernels now so the first real speech window is not slow (cold call ~0.4-0.8 s).
+    # Warm up CUDA/cuDNN kernels + Silero ONNX once, then release startup peak memory.
     t_warm = time.perf_counter()
     with torch.inference_mode():
-        _score_keywords(model, torch.full((1, win_samples), 0.05, device=device), kws, device)
+        _score_keywords(model, torch.full((1, det.win), 0.05, device=device), kws, device)
+    det.gate.push(np.zeros(det.hop, dtype=np.float32))
+    det.reset()
+    det.gate.reset_stats()
     if device.type == "cuda":
         torch.cuda.synchronize()
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     print(f"[apsara-wakeword] model warm-up: {(time.perf_counter() - t_warm) * 1000.0:.0f} ms", flush=True)
 
     rec_proc: subprocess.Popen | None = None
@@ -425,24 +585,44 @@ def run_daemon(cpu: bool = False) -> int:
                     pass
             rec_proc = None
 
+    def status(reason: str, paused: bool) -> None:
+        st = det.gate.stats
+        write_status(
+            running=True,
+            paused=paused,
+            reason=reason,
+            modelLoaded=True,
+            device=str(device),
+            keyword=det.cfg["keyword"],
+            sound=det.cfg["sound"],
+            threshold=det.cfg["threshold"],
+            gate=det.gate.mode,
+            gateWindows=st["windows"],
+            gateSkipped=st["skipped"],
+            noiseFloor=round(det.gate.noise_gate.noise_floor, 5),
+            rssMb=round(_rss_mb(), 1),
+            lastScore=round(det.last_score, 4),
+            lastTriggerAt=last_trigger_at,
+            lastTriggerScore=last_trigger_score,
+        )
+
+    if det.gate.vad is not None and det.gate.mode != "rms_only":
+        gate_desc = f"silero {det.gate.vad.backend} vad_thr={cfg['vadThreshold']}, abs rms floor={cfg['minRmsFloor']}"
+        if det.gate.uses_rms:
+            gate_desc += f", adaptive rms snr={cfg['snrRatio']}"
+        else:
+            gate_desc += "; adaptive rms is the fallback if silero fails to load"
+    else:
+        gate_desc = f"adaptive rms floor={cfg['minRmsFloor']} snr={cfg['snrRatio']} (silero not in use)"
     print(
-        f"[apsara-wakeword] loaded {ckpt.name} + {kw_path.name} on {device} "
-        f"(enabled={cfg['enabled']}, sound={cfg['sound']}, threshold={cfg['threshold']})",
+        f"[apsara-wakeword] loaded {ckpt.name} + {kw_path.name} on {device} | gate={det.gate.mode} "
+        f"({gate_desc}) | "
+        f"enabled={cfg['enabled']} sound={cfg['sound']} threshold={cfg['threshold']} patience={cfg['patience']} "
+        f"cooldown={cfg['cooldown']} | rss={_rss_mb():.0f} MB"
+        + (f" cuda_alloc={torch.cuda.memory_allocated() / 2**20:.1f} MiB" if device.type == "cuda" else ""),
         flush=True,
     )
-    write_status(
-        running=True,
-        paused=not cfg["enabled"],
-        reason="disabled" if not cfg["enabled"] else "listening",
-        modelLoaded=True,
-        device=str(device),
-        keyword=cfg["keyword"],
-        sound=cfg["sound"],
-        threshold=cfg["threshold"],
-        lastScore=0.0,
-        lastTriggerAt=None,
-        lastTriggerScore=None,
-    )
+    status("disabled" if not cfg["enabled"] else "listening", not cfg["enabled"])
 
     try:
         while not _STOP_REQUESTED:
@@ -453,9 +633,10 @@ def run_daemon(cpu: bool = False) -> int:
             if new_mtime != cfg_mtime:
                 cfg_mtime = new_mtime
                 cfg = load_config()
-                hits = 0
+                det.apply_config(cfg)
                 print(
-                    f"[apsara-wakeword] config reloaded: enabled={cfg['enabled']} sound={cfg['sound']} threshold={cfg['threshold']}",
+                    f"[apsara-wakeword] config reloaded: enabled={cfg['enabled']} sound={cfg['sound']} "
+                    f"threshold={cfg['threshold']} patience={cfg['patience']} gate={det.gate.mode}",
                     flush=True,
                 )
 
@@ -465,24 +646,10 @@ def run_daemon(cpu: bool = False) -> int:
             if not cfg["enabled"] or voice_busy or now < holdoff_until:
                 if rec_proc is not None:
                     stop_rec()
-                    ring[:] = 0.0
-                    hits = 0
-                reason = "disabled" if not cfg["enabled"] else ("voice_active" if voice_busy else "cooldown")
+                    det.reset()
                 if now - last_status_write >= 0.8:
                     last_status_write = now
-                    write_status(
-                        running=True,
-                        paused=True,
-                        reason=reason,
-                        modelLoaded=True,
-                        device=str(device),
-                        keyword=cfg["keyword"],
-                        sound=cfg["sound"],
-                        threshold=cfg["threshold"],
-                        lastScore=round(last_score, 4),
-                        lastTriggerAt=last_trigger_at,
-                        lastTriggerScore=last_trigger_score,
-                    )
+                    status("disabled" if not cfg["enabled"] else ("voice_active" if voice_busy else "cooldown"), True)
                 time.sleep(0.2)
                 continue
 
@@ -490,20 +657,10 @@ def run_daemon(cpu: bool = False) -> int:
                 stop_rec()
                 rec_proc = start_parecord(hop_samples)
                 if rec_proc is None or rec_proc.stdout is None:
-                    write_status(
-                        running=True,
-                        paused=True,
-                        reason="parecord_missing",
-                        modelLoaded=True,
-                        device=str(device),
-                        keyword=cfg["keyword"],
-                        sound=cfg["sound"],
-                        threshold=cfg["threshold"],
-                    )
+                    status("parecord_missing", True)
                     time.sleep(2.0)
                     continue
-                ring[:] = 0.0
-                hits = 0
+                det.reset()
 
             raw = rec_proc.stdout.read(hop_bytes)
             if not raw or len(raw) < hop_bytes:
@@ -512,75 +669,32 @@ def run_daemon(cpu: bool = False) -> int:
                 continue
 
             samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-            ring[:-hop_samples] = ring[hop_samples:]
-            ring[-hop_samples:] = samples
-
-            buf = ring
-            rms = float(np.sqrt(np.mean(buf * buf)))
-            if rms < cfg["minRms"]:
-                hits = 0
-                last_score = 0.0
-            else:
-                wav_chunk = torch.from_numpy(buf).unsqueeze(0).to(device)
-                scores, _ = _score_keywords(model, wav_chunk, kws, device)
-                prob = scores[0][1] if scores else 0.0
-                last_score = prob
-
-                if prob >= cfg["threshold"]:
-                    hits += 1
-                else:
-                    hits = 0
-
-                now = time.monotonic()
-                if hits >= cfg["patience"] and (now - last_trigger) >= cfg["cooldown"]:
-                    last_trigger = now
-                    last_trigger_at = time.time()
-                    last_trigger_score = round(prob, 4)
-                    hits = 0
-                    ring[:] = 0.0
-                    holdoff_until = now + max(2.2, cfg["cooldown"])
-
-                    sound_path = resolve_sound_path(cfg["sound"])
-                    if sound_path:
-                        _play_wake_sound(sound_path)
-
-                    print(
-                        f"[apsara-wakeword] TRIGGER 'Apsara' score={prob:.3f} sound={cfg['sound']}",
-                        flush=True,
-                    )
-                    write_status(
-                        running=True,
-                        paused=True,
-                        reason="triggered",
-                        modelLoaded=True,
-                        device=str(device),
-                        keyword=cfg["keyword"],
-                        sound=cfg["sound"],
-                        threshold=cfg["threshold"],
-                        lastScore=round(prob, 4),
-                        lastTriggerAt=last_trigger_at,
-                        lastTriggerScore=last_trigger_score,
-                    )
-                    stop_rec()
-                    trigger_widget_open(cfg["autoStartVoice"], cfg["wakeGreeting"])
-                    continue
+            prob, fired = det.feed(samples)
 
             now = time.monotonic()
+            if fired and (now - last_trigger) >= cfg["cooldown"]:
+                last_trigger = now
+                last_trigger_at = time.time()
+                last_trigger_score = round(prob or 0.0, 4)
+                det.reset()
+                holdoff_until = now + max(2.2, cfg["cooldown"])
+
+                sound_path = resolve_sound_path(cfg["sound"])
+                if sound_path:
+                    _play_wake_sound(sound_path)
+
+                print(
+                    f"[apsara-wakeword] TRIGGER 'Apsara' score={prob:.3f} sound={cfg['sound']} gate={det.gate.mode}",
+                    flush=True,
+                )
+                status("triggered", True)
+                stop_rec()
+                trigger_widget_open(cfg["autoStartVoice"], cfg["wakeGreeting"])
+                continue
+
             if now - last_status_write >= 1.0:
                 last_status_write = now
-                write_status(
-                    running=True,
-                    paused=False,
-                    reason="listening",
-                    modelLoaded=True,
-                    device=str(device),
-                    keyword=cfg["keyword"],
-                    sound=cfg["sound"],
-                    threshold=cfg["threshold"],
-                    lastScore=round(last_score, 4),
-                    lastTriggerAt=last_trigger_at,
-                    lastTriggerScore=last_trigger_score,
-                )
+                status("listening", False)
     finally:
         stop_rec()
         write_status(running=False, paused=True, reason="stopped", modelLoaded=False)
@@ -593,7 +707,21 @@ def main() -> int:
     parser.add_argument("--enroll", action="store_true", help="Re-enroll Apsara keyword template")
     parser.add_argument("--once-wav", type=Path, help="Score an audio file once and print JSON")
     parser.add_argument("--threshold", type=float, default=0.65)
+    parser.add_argument("--stream-wav", type=Path, nargs="+", help="Replay WAV(s) hop-by-hop through the exact daemon path (gate + GPU model)")
+    parser.add_argument("--patience", type=int, default=None)
+    parser.add_argument("--gate-mode", choices=WAKE_GATE_MODES, default=None)
     args = parser.parse_args()
+
+    if args.stream_wav:
+        cfg = load_config()
+        if args.threshold != 0.65 or "--threshold" in sys.argv:
+            cfg["threshold"] = args.threshold
+        if args.patience is not None:
+            cfg["patience"] = args.patience
+        if args.gate_mode:
+            cfg["gateMode"] = args.gate_mode
+        print(json.dumps(stream_wav(args.stream_wav, cfg, cpu=args.cpu)))
+        return 0
 
     if args.enroll:
         device = select_device(force_cpu=args.cpu)
