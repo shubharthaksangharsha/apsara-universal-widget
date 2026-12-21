@@ -53,6 +53,7 @@ test('Apsara automation tools contain the automation, screen and Omarchy device 
     'monitor_control',
     'game_control',
     'facecam_control',
+    'system_power_control',
     'turbo_display_control',
   ]);
   assert.equal(DEFAULT_LIVE_MODEL, 'gemini-live-1');

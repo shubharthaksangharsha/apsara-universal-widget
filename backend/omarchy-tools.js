@@ -345,9 +345,21 @@ async function facecamControl(args = {}) {
     };
   }
   if (action === 'guard_status') return clip(await pluginApi('facecam-lock', 'guard', { action: 'status' }));
-  if (action === 'open_settings') {
+  if (action === 'open_settings' || action === 'setup') {
     const r = await run('facecam-lock', ['setup'], { timeout: 10000 });
     return { ok: r.ok, message: r.ok ? 'Opened FaceCam Lock settings.' : (r.stderr || r.error || '').trim() };
+  }
+  if (action === 'studio') {
+    const r = await run('facecam-lock', ['studio'], { timeout: 10000 });
+    return { ok: r.ok, message: r.ok ? 'Opened FaceCam studio.' : (r.stderr || r.error || '').trim() };
+  }
+  if (action === 'preview') {
+    const r = await run('facecam-lock', ['preview'], { timeout: 10000 });
+    return { ok: r.ok, message: r.ok ? 'Opened FaceCam preview.' : (r.stderr || r.error || '').trim() };
+  }
+  if (action === 'retrain') {
+    const r = await run('facecam-lock', ['retrain'], { timeout: 25000 });
+    return { ok: r.ok, message: (r.stdout || r.stderr || 'Retrained FaceCam model.').trim().slice(0, 400) };
   }
   if (action === 'scan' || action === 'stop_scan') {
     return clip(await pluginApi('facecam-lock', action === 'scan' ? 'scan' : 'stop'));
@@ -355,8 +367,49 @@ async function facecamControl(args = {}) {
   if (action === 'lock') return clip(await pluginApi('facecam-lock', 'lock'));
   return {
     ok: false,
-    error: `Unknown or not allowed FaceCam action "${action}". Use status, guard_status, open_settings, scan, stop_scan or lock. Changing enrolment, people, the guard or boot settings is done by Shubh in FaceCam settings.`,
+    error: `Unknown FaceCam action "${action}". Use status, guard_status, open_settings, studio, preview, retrain, scan, stop_scan, or lock.`,
   };
+}
+
+async function systemPowerControl(args = {}) {
+  const action = String(args.action || '').toLowerCase().trim();
+  const confirm = Boolean(args.confirm);
+  const needsConfirm = ['shutdown', 'restart', 'reboot', 'logout'].includes(action);
+
+  if (!['lock', 'login', 'logout', 'restart', 'reboot', 'shutdown', 'suspend', 'sleep'].includes(action)) {
+    return { ok: false, error: `Unknown power/session action "${action}". Use lock, login, logout, restart, shutdown, or suspend.` };
+  }
+
+  if (needsConfirm && !confirm) {
+    return {
+      ok: false,
+      needsConfirmation: true,
+      action,
+      message: `Ask the user to confirm before running "${action}", then call system_power_control again with confirm=true.`,
+    };
+  }
+
+  if (action === 'lock' || action === 'login') {
+    const r = await run('omarchy-system-lock', [], { timeout: 8000 });
+    return { ok: r.ok, action, message: r.ok ? 'Screen locked (ready for login / FaceCam unlock).' : (r.stderr || r.error || '').trim() };
+  }
+  if (action === 'suspend' || action === 'sleep') {
+    const r = await run('systemctl', ['suspend'], { timeout: 8000 });
+    return { ok: r.ok, action: 'suspend', message: r.ok ? 'Suspending system.' : (r.stderr || r.error || '').trim() };
+  }
+
+  const mapped = action === 'restart' ? 'reboot' : action;
+  // Spawn detached after a short delay so Apsara can speak confirmation before the session closes
+  const { spawn } = require('child_process');
+  setTimeout(() => {
+    try {
+      const child = spawn('omarchy-system', [mapped], { detached: true, stdio: 'ignore' });
+      child.unref();
+    } catch {
+      // ignore
+    }
+  }, 900);
+  return { ok: true, action: mapped, scheduledInMs: 900, message: `Initiating ${mapped}...` };
 }
 
 const TURBO_CTL = '/home/shubharthak/.local/bin/turbo-ctl';
@@ -414,6 +467,7 @@ const OMARCHY_TOOL_HANDLERS = {
   game_control: gameControl,
   facecam_control: facecamControl,
   turbo_display_control: turboDisplayControl,
+  system_power_control: systemPowerControl,
 };
 
 function getOmarchyToolDeclarations(Behavior) {
@@ -486,12 +540,32 @@ function getOmarchyToolDeclarations(Behavior) {
     {
       name: 'facecam_control',
       description:
-        'FaceCam Lock (face unlock for the Omarchy lock screen). status: enrolment, daemon, camera, people and anti-spoof guard state. guard_status: anti-spoof guard details. open_settings: open the FaceCam Lock settings window. scan / stop_scan: ask the daemon to scan or stop scanning. lock: lock the session now. It cannot change enrolment, people, the guard or boot settings.',
+        'FaceCam Lock (face unlock for the Omarchy lock screen). status: enrolment, daemon, camera, people and anti-spoof guard state. guard_status: anti-spoof guard details. open_settings/setup: open FaceCam Lock settings. studio: open FaceCam studio. preview: live camera preview. retrain: retrain face model. scan / stop_scan: ask the daemon to scan or stop scanning. lock: lock the session now.',
       ...nb,
       parameters: {
         type: 'OBJECT',
         properties: {
-          action: { type: 'STRING', enum: ['status', 'guard_status', 'open_settings', 'scan', 'stop_scan', 'lock'] },
+          action: { type: 'STRING', enum: ['status', 'guard_status', 'open_settings', 'studio', 'preview', 'retrain', 'scan', 'stop_scan', 'lock'] },
+        },
+        required: ['action'],
+      },
+    },
+    {
+      name: 'system_power_control',
+      description:
+        'Power & session lifecycle on Omarchy Linux: lock/login (lock screen for FaceCam/password login), suspend/sleep, logout, restart/reboot, or shutdown. Always set confirm=true only after the user explicitly asks or confirms destructive actions (shutdown, restart, reboot, logout).',
+      ...nb,
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          action: {
+            type: 'STRING',
+            enum: ['lock', 'login', 'logout', 'restart', 'reboot', 'shutdown', 'suspend'],
+          },
+          confirm: {
+            type: 'BOOLEAN',
+            description: 'Required true for shutdown, restart, reboot, or logout.',
+          },
         },
         required: ['action'],
       },
@@ -531,6 +605,7 @@ module.exports = {
   gameControl,
   facecamControl,
   turboDisplayControl,
+  systemPowerControl,
   resolveBluetoothDevice,
   resolveGame,
 };
