@@ -712,6 +712,13 @@ function createAutomationBackend({
         if (args.duckVolumePct !== undefined) {
           patch.duckVolumePct = clampDuckPct(args.duckVolumePct, serverLiveConfig.duckVolumePct);
         }
+        if (args.widgetTheme !== undefined) {
+          const t = String(args.widgetTheme).toLowerCase().trim();
+          if (['omarchy', 'vegeta', 'auz', 'swiss', 'stripe', 'linear'].includes(t)) {
+            patch.widgetTheme = t;
+            broadcastToClients({ type: 'widget_ui_command', data: { action: 'set_theme', theme: t } });
+          }
+        }
 
         let liveConfigOut = { ...serverLiveConfig };
         if (Object.keys(patch).length > 0) {
@@ -772,12 +779,18 @@ function createAutomationBackend({
         let restarted = null;
         if (reconnectFields.length > 0 && args.autoRestart !== false && mgr) {
           restarted = 'live';
-          setTimeout(() => {
+          const switchedModel = Boolean(patch.model);
+          setTimeout(async () => {
             try {
               mgr.emit({ type: 'status', status: 'reconnecting', message: 'Switching Live session...' });
               mgr.disconnect({ silent: true });
               mgr.systemInstruction = `${AUTOMATION_SYSTEM_PROMPT}${memoryManager.formatPromptContext()}`;
-              mgr.connect().catch(() => {});
+              await mgr.connect();
+              if (switchedModel && mgr.recentTurns?.length > 0) {
+                mgr.sendRealtimeText(
+                  `[System] Model switched to ${mgr.activeModel}. Briefly confirm in 1 short sentence and continue from our recent conversation.`
+                );
+              }
             } catch {
               // ignore
             }
@@ -1295,13 +1308,19 @@ function createAutomationBackend({
             const updated = manager.updateConfig(patch);
             const saved = saveServerLiveConfig(patch);
             safeSend({ type: 'live_config', config: { ...updated, cuModel: saved.cuModel } });
-            const noReconnectKeys = new Set(['cuModel', 'audioDucking', 'duckVolumePct']);
+            const noReconnectKeys = new Set(['cuModel', 'audioDucking', 'duckVolumePct', 'widgetTheme']);
             const requiresReconnect = Object.keys(patch).some((k) => !noReconnectKeys.has(k));
             if (message.reconnect !== false && requiresReconnect) {
+              const switchedModel = Boolean(patch.model);
               safeSend({ type: 'status', status: 'reconnecting', message: 'Switching Live model...' });
               manager.disconnect({ silent: true });
               manager.systemInstruction = `${AUTOMATION_SYSTEM_PROMPT}${memoryManager.formatPromptContext()}`;
               await manager.connect();
+              if (switchedModel && manager.recentTurns?.length > 0) {
+                manager.sendRealtimeText(
+                  `[System] Model switched to ${manager.activeModel}. Briefly confirm in 1 short sentence and continue from our recent conversation.`
+                );
+              }
             }
             break;
           }

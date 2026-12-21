@@ -318,7 +318,15 @@ class LiveSessionManager {
     ];
     for (const key of allowed) {
       if (patch[key] !== undefined) {
-        this.config[key] = key === 'model' ? normalizeLiveModelId(patch[key]) : patch[key];
+        if (key === 'model') {
+          const nextModel = normalizeLiveModelId(patch[key]);
+          if (nextModel !== this.config.model) {
+            this.resumptionHandle = null;
+          }
+          this.config[key] = nextModel;
+        } else {
+          this.config[key] = patch[key];
+        }
       }
     }
     // Gemini Live requires proactiveAudio whenever proactiveVideo is active

@@ -1522,7 +1522,7 @@ class ApsaraDaemon:
             self._spawn(_key_op)
         elif cmd == "set_live_config":
             patch = msg.get("config") or {}
-            no_reconnect_keys = {"cuModel", "audioDucking", "duckVolumePct"}
+            no_reconnect_keys = {"cuModel", "audioDucking", "duckVolumePct", "widgetTheme"}
             if "audioDucking" in patch:
                 self.duck_enabled = bool(patch.get("audioDucking"))
             if "duckVolumePct" in patch:

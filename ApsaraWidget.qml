@@ -674,6 +674,8 @@ Item {
         root.sendCtl({ cmd: "set_muted", muted: true })
       } else if (act === "unmute_mic") {
         root.sendCtl({ cmd: "set_muted", muted: false })
+      } else if (act === "set_theme" && msg.theme) {
+        root.widgetTheme = String(msg.theme)
       } else if (act === "close") {
         root.close()
       }
@@ -1848,7 +1850,10 @@ Item {
                         MouseArea {
                           anchors.fill: parent
                           cursorShape: Qt.PointingHandCursor
-                          onClicked: root.widgetTheme = modelData.id
+                          onClicked: {
+                            root.widgetTheme = modelData.id
+                            root.sendCtl({ cmd: "set_live_config", reconnect: false, config: { widgetTheme: modelData.id } })
+                          }
                         }
                       }
                     }

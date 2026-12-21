@@ -62,7 +62,7 @@ function getWidgetToolDeclarations(Behavior) {
     {
       name: 'control_apsara_settings',
       description:
-        'Read or change Apsara own settings: voice, liveModel, cuModel (working model), thinkingLevel, vadMode, speechSpeed (0.75, 1.0, 1.25, 1.5, 1.75, 2.0; supported on gemini-live-1, gemini-live-duplex-1, and gemini-3.1-flash-live-preview), includeThoughts, proactiveAudio, audioDucking, duckVolumePct, wakewordEnabled, wakeGreeting, wakewordSound, or audio devices (listAudioDevices, micName, speakerName). Automatically restarts/reconnects Live or wakeword if a changed setting requires it (unless autoRestart is false).',
+        'Read or change Apsara own settings: voice, liveModel, cuModel (working model), thinkingLevel, vadMode, speechSpeed (0.75, 1.0, 1.25, 1.5, 1.75, 2.0; supported on gemini-live-1, gemini-live-duplex-1, and gemini-3.1-flash-live-preview), widgetTheme (omarchy, vegeta, auz, swiss, stripe, linear), includeThoughts, proactiveAudio, audioDucking, duckVolumePct, wakewordEnabled, wakeGreeting, wakewordSound, or audio devices (listAudioDevices, micName, speakerName). Automatically restarts/reconnects Live or wakeword if a changed setting requires it (unless autoRestart is false).',
       behavior: Behavior.NON_BLOCKING,
       parameters: {
         type: 'OBJECT',
@@ -73,6 +73,7 @@ function getWidgetToolDeclarations(Behavior) {
           thinkingLevel: { type: 'STRING', enum: ['minimal', 'low', 'medium', 'high', 'off'] },
           vadMode: { type: 'STRING', enum: ['auto', 'manual'] },
           speechSpeed: { type: 'STRING', enum: ['0.75', '1.0', '1.25', '1.5', '1.75', '2.0'], description: 'Speaking speed multiplier (0.75x to 2.0x)' },
+          widgetTheme: { type: 'STRING', enum: ['omarchy', 'vegeta', 'auz', 'swiss', 'stripe', 'linear'], description: 'Widget UI theme' },
           includeThoughts: { type: 'BOOLEAN' },
           proactiveAudio: { type: 'BOOLEAN' },
           audioDucking: { type: 'BOOLEAN' },
