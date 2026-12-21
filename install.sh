@@ -145,10 +145,19 @@ EOF
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload >/dev/null 2>&1 || true
-  # Keep both background Apsara services opt-in (disabled/stopped on install & boot)
+  # Keep backend opt-in (started on demand by widget), but keep wakeword active if enabled in config
   systemctl --user disable --now apsara-widget-backend.service >/dev/null 2>&1 || true
   if [[ -f "$KWS_DIR/kws.py" ]]; then
-    systemctl --user disable --now apsara-wakeword.service >/dev/null 2>&1 || true
+    WAKE_CFG="$HOME/.config/apsara-widget/wakeword-config.json"
+    WAKE_ENABLED="true"
+    if [[ -f "$WAKE_CFG" ]] && grep -q '"enabled"[[:space:]]*:[[:space:]]*false' "$WAKE_CFG"; then
+      WAKE_ENABLED="false"
+    fi
+    if [[ "$WAKE_ENABLED" == "true" ]]; then
+      systemctl --user restart apsara-wakeword.service >/dev/null 2>&1 || true
+    else
+      systemctl --user disable --now apsara-wakeword.service >/dev/null 2>&1 || true
+    fi
   fi
 fi
 

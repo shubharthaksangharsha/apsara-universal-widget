@@ -1080,7 +1080,7 @@ Item {
                   }
 
                   RowLayout {
-                    Layout.fillWidth: true
+                    width: parent.width
                     spacing: 6
                     Repeater {
                       model: root.speechSpeeds

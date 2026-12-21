@@ -518,8 +518,19 @@ class WakeDetector:
         n = len(samples)
         self.ring[:-n] = self.ring[n:]
         self.ring[-n:] = samples
-        self.gate.push(samples)
+        hop_rms = float(np.sqrt(np.mean(samples * samples)))
         rms = float(np.sqrt(np.mean(self.ring * self.ring)))
+        floor = self.cfg["minRmsFloor"]
+        # Battery optimization: during dead silence, skip Silero ONNX inference until audio rises near floor
+        if self.hits == 0 and hop_rms < (floor * 0.6) and rms < (floor * 0.75):
+            if self.gate.uses_rms:
+                self.gate.noise_gate.step(rms)
+            self.gate.stats["windows"] += 1
+            self.gate.stats["skipped"] += 1
+            self.gate.stats["rms_skip"] += 1
+            self.last_score = 0.0
+            return None, False
+        self.gate.push(samples)
         passed = self.gate.step(rms, self.win)
         if passed and rms < self.cfg["minRmsFloor"]:  # absolute floor, also when Silero is the primary gate
             passed = False
@@ -625,7 +636,7 @@ def run_daemon(cpu: bool = False) -> int:
     def refresh_audio_devices(force: bool = False) -> None:
         nonlocal audio_info, last_audio_probe
         now_t = time.monotonic()
-        if force or (now_t - last_audio_probe >= 4.0):
+        if force or (now_t - last_audio_probe >= 15.0):
             last_audio_probe = now_t
             audio_info = detect_audio_devices()
 
@@ -755,7 +766,7 @@ def run_daemon(cpu: bool = False) -> int:
                 trigger_widget_open(cfg["autoStartVoice"], cfg["wakeGreeting"])
                 continue
 
-            if now - last_status_write >= 1.0:
+            if now - last_status_write >= 2.5:
                 last_status_write = now
                 status("listening", False)
     finally:
