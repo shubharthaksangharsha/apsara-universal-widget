@@ -1525,7 +1525,7 @@ Item {
                           Text {
                             id: resetLbl
                             anchors.centerIn: parent
-                            text: "Reset"
+                            text: "Reset Stats"
                             textFormat: Text.PlainText
                             font.family: Commons.Style.font.family
                             font.pixelSize: 9
@@ -1558,19 +1558,22 @@ Item {
                         color: Commons.Color.muted
                       }
 
-                      // Multi-key list with Green / Yellow / Red quota bar
+                      // Multi-key list with Green / Yellow / Red quota bar + per-model sub-table
                       Repeater {
                         model: root.usageSummary.keys || []
                         delegate: Rectangle {
                           width: parent.width
-                          height: 36
+                          implicitHeight: keyCardCol.implicitHeight + 10
                           radius: 5
                           color: modelData.active ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.14) : Qt.rgba(1, 1, 1, 0.04)
                           border.width: 1
                           border.color: modelData.tier === "red" ? "#ef4444" : (modelData.tier === "yellow" ? "#facc15" : (modelData.active ? Commons.Color.accent : root.surfaceBorder))
 
                           Column {
-                            anchors.fill: parent
+                            id: keyCardCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
                             anchors.margins: 5
                             spacing: 4
 
@@ -1620,6 +1623,61 @@ Item {
                                 height: parent.height
                                 radius: 2
                                 color: modelData.tier === "red" ? "#ef4444" : (modelData.tier === "yellow" ? "#facc15" : "#34d399")
+                              }
+                            }
+
+                            // Per-key model usage sub-table
+                            Column {
+                              width: parent.width
+                              spacing: 2
+                              readonly property var modelRows: {
+                                var bm = (modelData.usage && modelData.usage.byModel) ? modelData.usage.byModel : {}
+                                var rows = []
+                                for (var m in bm) {
+                                  var st = bm[m] || {}
+                                  var isLive = m.indexOf("live") !== -1
+                                  rows.push({
+                                    model: m.replace("gemini-", "").replace("-flash-live-preview", ""),
+                                    kind: isLive ? "Live" : "Agent",
+                                    inOut: (st.inputTokens || 0) + "/" + (st.outputTokens || 0),
+                                    total: String(st.totalTokens || 0),
+                                    reqs: String(st.requests || 0)
+                                  })
+                                }
+                                return rows
+                              }
+
+                              Text {
+                                visible: parent.modelRows.length === 0
+                                text: "No usage recorded today (" + ((modelData.usage && modelData.usage.totalTokens) || 0) + " tok)"
+                                textFormat: Text.PlainText
+                                font.family: Commons.Style.font.family
+                                font.pixelSize: 9
+                                color: Commons.Color.muted
+                              }
+
+                              RowLayout {
+                                visible: parent.modelRows.length > 0
+                                width: parent.width
+                                spacing: 4
+                                Text { Layout.fillWidth: true; text: "Model"; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
+                                Text { Layout.preferredWidth: 34; text: "Type"; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
+                                Text { Layout.preferredWidth: 56; text: "In/Out"; horizontalAlignment: Text.AlignRight; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
+                                Text { Layout.preferredWidth: 38; text: "Total"; horizontalAlignment: Text.AlignRight; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
+                                Text { Layout.preferredWidth: 24; text: "Req"; horizontalAlignment: Text.AlignRight; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
+                              }
+
+                              Repeater {
+                                model: parent.modelRows
+                                delegate: RowLayout {
+                                  width: parent.width
+                                  spacing: 4
+                                  Text { Layout.fillWidth: true; elide: Text.ElideRight; text: modelData.model; font.pixelSize: 9; color: root.surfaceText; textFormat: Text.PlainText }
+                                  Text { Layout.preferredWidth: 34; text: modelData.kind; font.pixelSize: 9; color: modelData.kind === "Live" ? Commons.Color.accent : Commons.Color.muted; textFormat: Text.PlainText }
+                                  Text { Layout.preferredWidth: 56; text: modelData.inOut; horizontalAlignment: Text.AlignRight; font.pixelSize: 9; color: Commons.Color.muted; textFormat: Text.PlainText }
+                                  Text { Layout.preferredWidth: 38; text: modelData.total; horizontalAlignment: Text.AlignRight; font.pixelSize: 9; color: root.surfaceText; textFormat: Text.PlainText }
+                                  Text { Layout.preferredWidth: 24; text: modelData.reqs; horizontalAlignment: Text.AlignRight; font.pixelSize: 9; color: Commons.Color.muted; textFormat: Text.PlainText }
+                                }
                               }
                             }
                           }
