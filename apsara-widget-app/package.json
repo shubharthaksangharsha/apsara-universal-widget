@@ -45,6 +45,12 @@
         "deb"
       ],
       "category": "Utility"
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
     }
   },
   "eslintConfig": {

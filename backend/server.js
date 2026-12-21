@@ -450,6 +450,8 @@ function createAutomationBackend({
 
   let lastLiveProgressAt = 0;
 
+  let activeConversationId = null;
+
   function notifyLiveSessions(text, { turnComplete = true } = {}) {
     for (const mgr of activeManagers) {
       if (mgr.session && mgr.setupCompleted && mgr.activeCaps?.supportsDiscreteInput !== false) {
@@ -482,12 +484,47 @@ function createAutomationBackend({
       broadcastBridgeJson(bridgeAiStatusSnapshot());
 
       if (evt.type === 'cu_started') {
+        cuRunner.checkpointer?.upsertAutomationRun({
+          taskId: evt.taskId,
+          conversationId: activeConversationId,
+          prompt: evt.goal || '',
+          brief: `${evt.cuModel} on ${evt.monitor} (${evt.jevCount || 0} Jev elements)`,
+          cuModel: evt.cuModel || '',
+          status: 'running',
+        });
+        const evId = cuRunner.checkpointer?.appendAutomationEvent({
+          taskId: evt.taskId,
+          seq: 0,
+          eventType: evt.type,
+          node: evt.currentNode || 'perceive',
+          status: 'running',
+          payload: { goal: evt.goal, cuModel: evt.cuModel, monitor: evt.monitor, jevCount: evt.jevCount },
+        });
+        if (evt.preview) {
+          cuRunner.checkpointer?.saveAutomationImage({
+            taskId: evt.taskId,
+            eventId: evId,
+            kind: 'initial_preview',
+            mimeType: 'image/jpeg',
+            base64Data: evt.preview,
+          });
+        }
         lastLiveProgressAt = Date.now();
         notifyLiveSessions(
           `[Live Event] Automation started: "${evt.goal}" (${evt.cuModel}, ${evt.jevCount || 0} UI elements).`,
           { turnComplete: false }
         );
       } else if (evt.type === 'cu_step' && (evt.status === 'done' || evt.status === 'error')) {
+        cuRunner.checkpointer?.appendAutomationEvent({
+          taskId: evt.taskId,
+          seq: evt.seq || 0,
+          eventType: evt.type,
+          node: 'act',
+          action: evt.action || '',
+          intent: evt.intent || '',
+          status: evt.status || '',
+          payload: { argsSummary: evt.argsSummary, error: evt.error || null },
+        });
         const now = Date.now();
         if (now - lastLiveProgressAt >= 4500) {
           lastLiveProgressAt = now;
@@ -498,17 +535,57 @@ function createAutomationBackend({
             { turnComplete: true }
           );
         }
+      } else if (evt.type === 'cu_preview' && evt.preview) {
+        cuRunner.checkpointer?.saveAutomationImage({
+          taskId: evt.taskId,
+          kind: 'step_preview',
+          mimeType: 'image/jpeg',
+          base64Data: evt.preview,
+        });
       } else if (evt.type === 'cu_gate') {
+        cuRunner.checkpointer?.appendAutomationEvent({
+          taskId: evt.taskId,
+          seq: evt.seq || 0,
+          eventType: evt.type,
+          node: 'safety_gate',
+          action: evt.action || '',
+          intent: evt.intent || '',
+          status: 'awaiting_approval',
+          payload: { explanation: evt.explanation },
+        });
         notifyLiveSessions(
           `[System Notice] Action "${evt.intent}" requires user approval: ${evt.explanation}. Briefly inform the user to tap Approve or Deny.`,
           { turnComplete: true }
         );
       } else if (evt.type === 'cu_take_control' && evt.active) {
+        cuRunner.checkpointer?.appendAutomationEvent({
+          taskId: evt.taskId,
+          eventType: evt.type,
+          node: 'take_control',
+          status: 'take_control',
+          payload: { reason: evt.reason },
+        });
         notifyLiveSessions(
           `[System Notice] Automation paused in Take Control mode: ${evt.reason}. Let the user know they can control the screen now and tap Hand Back when ready.`,
           { turnComplete: true }
         );
       } else if (evt.type === 'cu_done') {
+        cuRunner.checkpointer?.upsertAutomationRun({
+          taskId: evt.taskId,
+          conversationId: activeConversationId,
+          prompt: evt.goal || '',
+          output: evt.summary || evt.error || evt.status || '',
+          cuModel: evt.cuModel || '',
+          status: evt.status || 'done',
+        });
+        cuRunner.checkpointer?.appendAutomationEvent({
+          taskId: evt.taskId,
+          seq: evt.stepsCount || 0,
+          eventType: evt.type,
+          node: evt.status || 'done',
+          status: evt.status || 'done',
+          payload: { summary: evt.summary || evt.error || '' },
+        });
         notifyLiveSessions(
           `[Desktop Automation ${String(evt.status || 'done').toUpperCase()}] Goal: "${evt.goal}". Outcome: ${evt.summary || evt.error || evt.status}`,
           { turnComplete: true }
@@ -1038,6 +1115,33 @@ function createAutomationBackend({
     };
 
     let manager = null;
+    const convId = `conv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    activeConversationId = convId;
+    cuRunner.checkpointer?.startConversation({
+      id: convId,
+      model: serverLiveConfig.model,
+      apiKeyId: apiKeyPool.activeKeyId || '',
+    });
+    let userAudioBufs = [];
+    let userAudioBytes = 0;
+    let geminiAudioBufs = [];
+    let geminiAudioBytes = 0;
+    let lastUserTxt = '';
+    let lastAssistantTxt = '';
+    const flushAudioTurn = (speaker, bufs, mimeType, transcript) => {
+      if (!bufs.length) return;
+      const combined = Buffer.concat(bufs);
+      const rate = speaker === 'gemini' ? 48000 : 32000; // bytes/sec (24kHz vs 16kHz s16le)
+      const durationMs = Math.round((combined.length / rate) * 1000);
+      cuRunner.checkpointer?.saveAudioClip({
+        conversationId: convId,
+        speaker,
+        mimeType,
+        buffer: combined,
+        durationMs,
+        transcript,
+      });
+    };
     const executeAutomationTool = createLiveExecutorFor(() => manager);
     let lastDuplexToolAt = 0;
     let lastDuplexUserText = '';
@@ -1094,6 +1198,11 @@ function createAutomationBackend({
             safeSend({ type: 'gemini_message', data: { setupComplete: {} } });
             break;
           case 'audio':
+            if (evt.data && geminiAudioBytes < 960_000) {
+              const b = Buffer.from(evt.data, 'base64');
+              geminiAudioBufs.push(b);
+              geminiAudioBytes += b.length;
+            }
             safeSend({
               type: 'gemini_message',
               data: { data: evt.data, mimeType: evt.mimeType || 'audio/pcm;rate=24000' },
@@ -1103,6 +1212,20 @@ function createAutomationBackend({
             safeSend({ type: 'gemini_message', data: { text: evt.text } });
             break;
           case 'turn_complete':
+            if (lastUserTxt) {
+              cuRunner.checkpointer?.appendMessage({ conversationId: convId, role: 'user', text: lastUserTxt });
+              flushAudioTurn('user', userAudioBufs, 'audio/pcm;rate=16000', lastUserTxt);
+              userAudioBufs = [];
+              userAudioBytes = 0;
+              lastUserTxt = '';
+            }
+            if (lastAssistantTxt) {
+              cuRunner.checkpointer?.appendMessage({ conversationId: convId, role: 'assistant', text: lastAssistantTxt });
+              flushAudioTurn('gemini', geminiAudioBufs, 'audio/pcm;rate=24000', lastAssistantTxt);
+              geminiAudioBufs = [];
+              geminiAudioBytes = 0;
+              lastAssistantTxt = '';
+            }
             safeSend({ type: 'gemini_message', data: { serverContent: { turnComplete: true } } });
             safeSend(evt);
             break;
@@ -1118,6 +1241,10 @@ function createAutomationBackend({
             safeSend({ type: 'error', error: evt.message, message: evt.message });
             break;
           default:
+            if (evt.type === 'transcript') {
+              if (evt.role === 'user') lastUserTxt = String(evt.text || '');
+              else if (evt.role === 'assistant') lastAssistantTxt = String(evt.text || '');
+            }
             if (evt.type === 'transcript' && evt.role === 'user' && manager?.activeCaps?.isDuplex) {
               lastDuplexUserText = String(evt.text || '');
               if (duplexIntentTimer) clearTimeout(duplexIntentTimer);
@@ -1202,7 +1329,14 @@ function createAutomationBackend({
           }
 
           case 'audio': {
-            if (!switchingModality) manager.sendAudio(message.data);
+            if (!switchingModality) {
+              if (message.data && userAudioBytes < 640_000) {
+                const b = Buffer.from(message.data, 'base64');
+                userAudioBufs.push(b);
+                userAudioBytes += b.length;
+              }
+              manager.sendAudio(message.data);
+            }
             break;
           }
 
@@ -1294,6 +1428,12 @@ function createAutomationBackend({
     });
 
     clientWs.on('close', () => {
+      if (lastUserTxt) cuRunner.checkpointer?.appendMessage({ conversationId: convId, role: 'user', text: lastUserTxt });
+      if (lastAssistantTxt) cuRunner.checkpointer?.appendMessage({ conversationId: convId, role: 'assistant', text: lastAssistantTxt });
+      flushAudioTurn('user', userAudioBufs, 'audio/pcm;rate=16000', lastUserTxt);
+      flushAudioTurn('gemini', geminiAudioBufs, 'audio/pcm;rate=24000', lastAssistantTxt);
+      cuRunner.checkpointer?.endConversation(convId);
+      if (activeConversationId === convId) activeConversationId = null;
       activeManagers.delete(manager);
       syncVoiceWsActiveFlag(activeManagers.size);
       manager.disconnect();
@@ -1420,6 +1560,18 @@ function createAutomationBackend({
 
   app.get('/api/reminders', (req, res) => {
     res.json({ success: true, ...reminderManager.list({ include_disabled: true }) });
+  });
+
+  app.get('/api/db/overview', (req, res) => {
+    res.json({ success: true, ...cuRunner.checkpointer.getRelationalOverview(req.query.limit || 20) });
+  });
+
+  app.get('/api/db/conversation/:id', (req, res) => {
+    res.json({ success: true, ...cuRunner.checkpointer.getConversationDetail(req.params.id) });
+  });
+
+  app.get('/api/db/automation/:taskId', (req, res) => {
+    res.json({ success: true, ...cuRunner.checkpointer.getAutomationDetail(req.params.taskId) });
   });
 
   app.get('/api/live/config', (req, res) => {
