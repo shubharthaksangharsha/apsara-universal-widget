@@ -487,13 +487,13 @@ function createAutomationBackend({
         );
       } else if (evt.type === 'cu_step' && (evt.status === 'done' || evt.status === 'error')) {
         const now = Date.now();
-        if (now - lastLiveProgressAt >= 3500) {
+        if (now - lastLiveProgressAt >= 4500) {
           lastLiveProgressAt = now;
           const label = evt.intent || evt.action;
           const errInfo = evt.error ? ` — ${String(evt.error).slice(0, 80)}` : '';
           notifyLiveSessions(
-            `[Live Event] Step #${evt.seq}: ${label} (${evt.status}${errInfo}).`,
-            { turnComplete: false }
+            `[Live Event] Step #${evt.seq}: ${label} (${evt.status}${errInfo}). Give a super brief 4-6 word spoken progress update.`,
+            { turnComplete: true }
           );
         }
       } else if (evt.type === 'cu_gate') {
