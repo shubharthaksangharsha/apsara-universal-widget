@@ -1097,44 +1097,90 @@ Item {
                     }
                   }
 
-                  Text {
-                    visible: root.supportsSpeechSpeed
-                    text: "SPEAKING SPEED"
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.caption
-                    font.bold: true
-                    color: Commons.Color.muted
-                  }
-
                   RowLayout {
                     visible: root.supportsSpeechSpeed
                     width: parent.width
-                    spacing: 6
-                    Repeater {
-                      model: root.speechSpeeds
-                      delegate: Rectangle {
-                        required property string modelData
-                        Layout.fillWidth: true
-                        height: Commons.Style.space(24)
-                        radius: Math.max(4, root.panelRadius - 4)
-                        color: root.speechSpeed === modelData ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                        Text {
-                          anchors.centerIn: parent
-                          text: modelData + "x"
-                          textFormat: Text.PlainText
-                          font.family: Commons.Style.font.family
-                          font.pixelSize: Commons.Style.font.bodySmall
-                          color: root.speechSpeed === modelData ? Commons.Color.background : root.surfaceText
+                    Text {
+                      Layout.fillWidth: true
+                      text: "SPEAKING SPEED"
+                      textFormat: Text.PlainText
+                      font.family: Commons.Style.font.family
+                      font.pixelSize: Commons.Style.font.caption
+                      font.bold: true
+                      color: Commons.Color.muted
+                    }
+                    Text {
+                      text: root.speechSpeed + "x"
+                      textFormat: Text.PlainText
+                      font.family: Commons.Style.font.family
+                      font.pixelSize: Commons.Style.font.caption
+                      font.bold: true
+                      color: Commons.Color.accent
+                    }
+                  }
+
+                  // Horizontal playback speed dragger (0.75x - 2.0x)
+                  Item {
+                    id: speedDragger
+                    visible: root.supportsSpeechSpeed
+                    width: parent.width
+                    height: 28
+                    readonly property var stops: [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+                    readonly property int currentIdx: {
+                      var n = Number(root.speechSpeed || "1.0")
+                      var best = 1
+                      var bestD = 99
+                      for (var i = 0; i < stops.length; i++) {
+                        var d = Math.abs(stops[i] - n)
+                        if (d < bestD) { bestD = d; best = i }
+                      }
+                      return best
+                    }
+                    readonly property real normVal: currentIdx / (stops.length - 1)
+
+                    Rectangle {
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: parent.width
+                      height: 6
+                      radius: 3
+                      color: Qt.rgba(1, 1, 1, 0.12)
+                      Rectangle {
+                        width: Math.max(8, parent.width * speedDragger.normVal)
+                        height: parent.height
+                        radius: 3
+                        color: Commons.Color.accent
+                      }
+                    }
+
+                    Rectangle {
+                      id: speedKnob
+                      width: 16
+                      height: 16
+                      radius: 8
+                      anchors.verticalCenter: parent.verticalCenter
+                      x: Math.max(0, Math.min(parent.width - width, (parent.width - width) * speedDragger.normVal))
+                      color: Commons.Color.accent
+                      border.width: 2
+                      border.color: "#ffffff"
+                    }
+
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      function pickFromX(mx) {
+                        var ratio = Math.max(0.0, Math.min(1.0, mx / Math.max(1, speedDragger.width)))
+                        var idx = Math.round(ratio * (speedDragger.stops.length - 1))
+                        var valStr = String(speedDragger.stops[idx])
+                        if (valStr === "1") valStr = "1.0"
+                        if (valStr === "2") valStr = "2.0"
+                        if (root.speechSpeed !== valStr) {
+                          root.speechSpeed = valStr
                         }
-                        MouseArea {
-                          anchors.fill: parent
-                          cursorShape: Qt.PointingHandCursor
-                          onClicked: {
-                            root.speechSpeed = modelData
-                            root.sendCtl({ cmd: "set_live_config", config: { speechSpeed: modelData } })
-                          }
-                        }
+                      }
+                      onPressed: (mouse) => pickFromX(mouse.x)
+                      onPositionChanged: (mouse) => { if (pressed) pickFromX(mouse.x) }
+                      onReleased: {
+                        root.sendCtl({ cmd: "set_live_config", config: { speechSpeed: root.speechSpeed } })
                       }
                     }
                   }
@@ -2571,54 +2617,57 @@ Item {
           }
         }
 
-        // 5. Minimized Corner Orb (only when minimized; zero screen clutter during automation)
+        // 5. Minimized Corner Capsule (Orb + comfortable Mute button)
         Rectangle {
           id: miniOrb
           visible: root.minimized
           anchors.right: parent.right
-          width: Commons.Style.space(48)
-          height: Commons.Style.space(48)
-          radius: width / 2
+          width: miniRow.implicitWidth + Commons.Style.space(14)
+          height: Commons.Style.space(52)
+          radius: height / 2
           color: root.surfaceBg
           border.width: 1
           border.color: (root.voiceConnected || root.automationRunning) ? Commons.Color.accent : root.surfaceBorder
 
-          ApsaraSiriCore {
+          Row {
+            id: miniRow
             anchors.centerIn: parent
-            active: root.opened && root.minimized
-            connected: root.voiceConnected
-            listening: root.voiceListening
-            speaking: root.voiceSpeaking
-            thinking: root.thinkingActive || root.automationRunning
-            muted: root.micMuted
-            audioLevel: root.audioLevel
-            coreSize: 38
-            onClicked: root.minimized = false
-          }
+            spacing: Commons.Style.space(8)
 
-          Rectangle {
-            width: 18
-            height: 18
-            radius: 9
-            anchors.left: parent.left
-            anchors.bottom: parent.bottom
-            anchors.leftMargin: -4
-            anchors.bottomMargin: -2
-            color: root.micMuted ? "#ef4444" : root.surfaceBg
-            border.width: 1
-            border.color: root.micMuted ? "#fca5a5" : root.surfaceBorder
-            Text {
-              anchors.centerIn: parent
-              text: root.micMuted ? "󰍭" : "󰍬"
-              textFormat: Text.PlainText
-              font.family: Commons.Style.font.family
-              font.pixelSize: 10
-              color: root.micMuted ? "#ffffff" : root.surfaceText
+            Rectangle {
+              width: 30
+              height: 30
+              radius: 15
+              anchors.verticalCenter: parent.verticalCenter
+              color: root.micMuted ? "#ef4444" : Qt.rgba(1, 1, 1, 0.09)
+              border.width: 1
+              border.color: root.micMuted ? "#fca5a5" : root.surfaceBorder
+              Text {
+                anchors.centerIn: parent
+                text: root.micMuted ? "󰍭" : "󰍬"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: 14
+                color: root.micMuted ? "#ffffff" : root.surfaceText
+              }
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.sendCtl({ cmd: "set_muted", muted: !root.micMuted })
+              }
             }
-            MouseArea {
-              anchors.fill: parent
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.sendCtl({ cmd: "set_muted", muted: !root.micMuted })
+
+            ApsaraSiriCore {
+              anchors.verticalCenter: parent.verticalCenter
+              active: root.opened && root.minimized
+              connected: root.voiceConnected
+              listening: root.voiceListening
+              speaking: root.voiceSpeaking
+              thinking: root.thinkingActive || root.automationRunning
+              muted: root.micMuted
+              audioLevel: root.audioLevel
+              coreSize: 38
+              onClicked: root.minimized = false
             }
           }
         }
