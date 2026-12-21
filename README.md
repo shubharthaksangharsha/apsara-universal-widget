@@ -17,9 +17,14 @@ Apsara Assistant combines a hardware-accelerated native **Omarchy Shell overlay 
 
 ## Features
 
-**Siri-Robot Core.** Blends Apple Siri's spinning iridescent plasma ring and live audio-reactive sine-wave canvas ribbons (`SiriRobotCore.js` / `ApsaraSiriCore.qml`) with Shubharthak's animated Pixel Robot (`mysecondwebsite/robot-sprites`): pulsing antenna, blinking visor eyes, 3-bar amplitude-reactive mouth, tilting head, ear-cupping `listen` pose, finger-to-lips `shh` mute pose, `thinking` chin pose, and speaking gestures.
+**Vegeta Ultra Ego Ki Orb (`ApsaraSiriCore.qml`).** Blends Apple Siri's spinning iridescent plasma ring and audio-reactive wave canvas with a **Vegeta Ultra Ego / Ki Charging Energy Orb** inspired by `~/theme-manager/themes/vegeta/colors.toml` (`#060913` void core, `#38bdf8` cyan Ki, `#c084fc` / `#a855f7` Ultra Ego purple/magenta, `#fbbf24` / `#fde047` golden Ki lightning arcs, `#34d399` emerald spark), featuring rising plasma wisps and audio-reactive energy surges.
 
-**Gemini Live Engine (`gemini-4-live` + `gemini-3.1-flash-live-preview`).** Uses `gemini-4-live` as the primary Live model with automatic failover to `gemini-3.1-flash-live-preview`. Supports **Proactive Video & Proactive Audio** (streams live 1 FPS video so Gemini Live observes screen/camera changes natively and speaks proactively when something meaningful happens), instant voice barge-in interruption (`START_OF_ACTIVITY_INTERRUPTS` + 30ms paced PipeWire playback + adaptive software mic gain & echo cancellation), `contextWindowCompression` for unlimited audio/video length, 2-hour `sessionResumption`, graceful `goAway` reconnects, accumulated full-turn input/output audio transcription, Auto & Manual Push-to-Talk (`activityStart` / `activityEnd`) VAD, `NON_BLOCKING` / `BLOCKING` tool scheduling, and ephemeral token minting.
+**Gemini Live Engine (`gemini-live-1`, `gemini-live-duplex-1`, `gemini-4-live`, `gemini-3.8-live`, `gemini-3.1-flash-live-preview`).** Defaults to `gemini-live-1` with automatic failover across `gemini-4-live`, `gemini-3.8-live-extended-thinking`, `gemini-3.8-live`, and `gemini-3.1-flash-live-preview`:
+- **`gemini-live-1`** (Live Interactions API): Supports thinking levels (`minimal`, `low`, `medium`, `high`), discrete turns, async tools, and proactive audio/video.
+- **`gemini-live-duplex-1`** (Live Interactions API): Continuous full-duplex see/hear/speak peer voice stream without discrete turn-taking pauses.
+- **Speaking Speed Control**: Switch between **`0.8x`**, **`1.0x`**, **`1.2x`**, and **`1.4x`** in Settings or by voice (`control_apsara_settings`), plus **PipeWire Audio Routing & Ducking** (`Logitech Camera` / `Laptop Mic`; `W3 Speaker` / `Laptop Speaker` / `Monitor Speaker (HDMI)`), WebRTC AEC + Bluetooth speaker-gate, **Proactive Video & Audio**, `contextWindowCompression`, 2-hour `sessionResumption`, and Auto / Manual Push-to-Talk VAD.
+
+**Fast Local Tools & Hybrid Desktop Automation.** Prefers direct local tools (`get_system_status` for battery/CPU/RAM/disk/audio/window, `run_python` for Python 3 calculations/scripts, `bluetooth_control`, `monitor_control`, `game_control`, `facecam_control`, `control_widget_ui`, `control_apsara_settings`, `restart_apsara`) for simple requests and reserves `run_computer_task` (Stateful Graph + Jev AX/CDP + Gemini 4 Computer Use) for complex multi-step GUI workflows. Always opens in normal mode by default and returns to normal mode when closing the agent window.
 
 **Gemini 4 Background Agents.** Launch asynchronous tasks via the Interactions API (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, `deep-research-preview-04-2026`, and `antigravity-preview-09-2026`) right from voice or the **Gemini 4 Agents** drawer. Runs stream with `last_event_id` SSE recovery, persist across restarts, support cancellation, and automatically report results back into active voice sessions.
 
@@ -65,7 +70,7 @@ Add your `GEMINI_API_KEY` inside `~/.config/apsara-widget/env` (or `backend/.env
 ```bash
 omarchy plugin update apsara.widget
 ~/apsara-universal-widget/install.sh
-omarchy restart shell
+omarchy-restart-shell
 ```
 
 `./uninstall.sh` cleanly disables the plugin, stops/removes the systemd service, and removes the launcher, Hyprland rule/hotkey, and menu entry while keeping your repository checkout intact.
@@ -79,7 +84,7 @@ apsara-widget electron      # Launches borderless floating Electron widget
 
 ## Wake word ("Apsara")
 
-`apsara-wakeword.service` runs `apsara_wakeword.py`: a lean GPU daemon (`~/apsara-kws` PhonemeKWS on CUDA, `torch.inference_mode`, 1 CPU thread) fronted by **Silero VAD** (ONNX, 1 thread) as the primary speech gate. The adaptive RMS `NoiseGate` is the fallback if Silero cannot be loaded (gate mode `vad_rms_fallback`, override with `APSARA_GATE_MODE=vad_plus_rms|vad_only|rms_only`); a tiny absolute RMS floor (`APSARA_MIN_RMS_FLOOR=0.003`) applies in every mode. On detection it plays the wake sound and runs `apsara-widget open` (voice + greeting).
+`apsara-wakeword.service` runs `apsara_wakeword.py` on CPU (`~650 MB` RSS, `1` thread) using `~/apsara-kws` PhonemeKWS fronted by **Silero VAD** (ONNX) + adaptive RMS (`vad_plus_rms`). During dead silence, a zero-cost RMS pre-gate skips Silero ONNX inference and scales back idle polling (`15s` device probe / `2.5s` status write) to minimize battery drain; `install.sh` keeps the service active whenever `wakeword-config.json` has `"enabled": true`. On detection it plays the wake sound (`toast.wav` / `play.wav` / `chime_play.wav`) and opens Apsara in normal mode with Live voice active.
 
 **On/Off toggle:** the **Wake Word: ON/OFF** chip in the widget's wake-word settings (native overlay and React/Electron UI), or from a shell:
 
@@ -165,7 +170,7 @@ omarchy-shell shell summon apsara.widget '{"text":"What workspace am I on?"}'
 If Apsara Assistant saves you time or inspires your desktop workflow, you can
 [buy me a coffee on Ko-fi](https://ko-fi.com/devshubh).
 
-Bugs, errors, or anything else: open **Contact** on [freepte.devshubh.me](https://freepte.devshubh.me). The message comes straight to me. You can also open an issue on this repo.
+Bugs, errors, or anything else: open **Contact** on [freepte.devshubh.me](https://freepte.devshubh.me). The message comes straight to me. You can also check [issues.md](issues.md) for resolved troubleshooting logs or open an issue on this repo.
 
 Made with ❤️ by **Shubharthak Sangharsha** ([GitHub](https://github.com/shubharthaksangharsha) · [Ko-fi](https://ko-fi.com/devshubh) · [freepte.devshubh.me](https://freepte.devshubh.me))
 
