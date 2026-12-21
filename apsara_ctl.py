@@ -469,6 +469,8 @@ class ApsaraDaemon:
         )
 
     def _is_own_or_internal_sink_input(self, si: dict) -> bool:
+        if self.aec_module_id and str(si.get("owner_module") or "") == str(self.aec_module_id):
+            return True
         props = si.get("properties") or {}
         proc = self.play_proc
         if proc and str(props.get("application.process.id") or "") == str(proc.pid):
@@ -476,7 +478,7 @@ class ApsaraDaemon:
         media_name = str(props.get("media.name") or "").lower()
         app_name = str(props.get("application.name") or "").lower()
         node_name = str(props.get("node.name") or "").lower()
-        if "apsara" in media_name or "apsara" in app_name or "apsara" in node_name:
+        if any(tok in s for s in (media_name, app_name, node_name) for tok in ("apsara", "echo-cancel")):
             return True
         if app_name in ("paplay", "pw-play", "aplay") and any(
             w in media_name for w in ("toast.wav", "play.wav", "chime_play.wav")
@@ -662,6 +664,17 @@ class ApsaraDaemon:
                     subprocess.run(["pactl", "set-sink-volume", "apsara_aec_spk", "65536"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
                     if def_sink and "apsara_aec" not in def_sink:
                         subprocess.run(["pactl", "set-sink-mute", def_sink, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+                    # Clear any persisted module-stream-restore ducking on echo-cancel-playback
+                    for si in (self._pactl_json(["list", "sink-inputs"]) or []):
+                        if not isinstance(si, dict):
+                            continue
+                        idx = si.get("index")
+                        if not isinstance(idx, int):
+                            continue
+                        nname = str((si.get("properties") or {}).get("node.name") or "").lower()
+                        if str(si.get("owner_module") or "") == str(self.aec_module_id) or "echo-cancel" in nname:
+                            subprocess.run(["pactl", "set-sink-input-mute", str(idx), "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+                            subprocess.run(["pactl", "set-sink-input-volume", str(idx), "65536"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
                 except Exception:
                     pass
                 return self.aec_source_name
