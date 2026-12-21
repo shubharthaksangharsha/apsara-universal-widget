@@ -153,6 +153,9 @@ Item {
     panelUnloadTimer.stop()
     root.opened = true
     root.minimized = false
+    root.showDrawer = false
+    root.showAutomationCard = false
+    root.showTextBar = false
     var alreadyRunning = ctlProc.running
     sendCtl({ cmd: "set_ui_open", open: true })
     if (alreadyRunning) {
@@ -186,7 +189,9 @@ Item {
 
   function close() {
     root.opened = false
+    root.minimized = false
     root.showDrawer = false
+    root.showAutomationCard = false
     root.showTextBar = false
     activityHideTimer.stop()
     panelUnloadTimer.restart()
@@ -591,7 +596,7 @@ Item {
         root.minimized = true
         root.showDrawer = false
         root.showTextBar = false
-      } else if (act === "restore") {
+      } else if (act === "restore" || act === "normal_mode") {
         root.opened = true
         root.minimized = false
       } else if (act === "open_settings") {
@@ -600,23 +605,46 @@ Item {
         root.showDrawer = true
       } else if (act === "close_settings") {
         root.showDrawer = false
-      } else if (act === "show_automation") {
+      } else if (act === "toggle_settings") {
+        root.opened = true
+        root.minimized = false
+        root.showDrawer = !root.showDrawer
+      } else if (act === "show_automation" || act === "switch_to_agent_window") {
+        root.opened = true
         root.minimized = false
         root.showAutomationCard = true
-      } else if (act === "hide_automation") {
+      } else if (act === "hide_automation" || act === "close_agent_window") {
         root.showAutomationCard = false
+        root.minimized = false
+      } else if (act === "show_preview") {
+        root.showPreviewThumb = true
+      } else if (act === "hide_preview") {
+        root.showPreviewThumb = false
       } else if (act === "show_transcript") {
+        root.opened = true
         root.minimized = false
         root.showTranscriptCard = true
       } else if (act === "hide_transcript") {
         root.showTranscriptCard = false
+      } else if (act === "expand_transcript") {
+        root.opened = true
+        root.minimized = false
+        root.showTranscriptCard = true
+        root.transcriptExpanded = true
+      } else if (act === "compact_transcript") {
+        root.transcriptExpanded = false
       } else if (act === "clear_transcript") {
         root.clearTranscript()
       } else if (act === "show_text_bar") {
+        root.opened = true
         root.minimized = false
         root.showTextBar = true
       } else if (act === "hide_text_bar") {
         root.showTextBar = false
+      } else if (act === "mute_mic") {
+        root.sendCtl({ cmd: "set_muted", muted: true })
+      } else if (act === "unmute_mic") {
+        root.sendCtl({ cmd: "set_muted", muted: false })
       } else if (act === "close") {
         root.close()
       }
@@ -1551,7 +1579,10 @@ Item {
                   MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: root.showAutomationCard = false
+                    onClicked: {
+                      root.showAutomationCard = false
+                      root.minimized = false
+                    }
                   }
                 }
               }
