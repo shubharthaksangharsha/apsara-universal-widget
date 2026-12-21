@@ -24,6 +24,7 @@ const {
   summarizeActionArgs,
 } = require('./computer-use');
 const { DEFAULT_CU_MODEL, getCuEscalationChain } = require('./models');
+const { apiKeyPool } = require('./api-key-pool');
 const {
   captureJevPerception,
   executeJevAction,
@@ -383,6 +384,15 @@ class GraphAutomationRunner {
             },
             reqOpts
           );
+          const u = interaction?.usage || {};
+          apiKeyPool.recordUsage({
+            apiKey: apiKeyPool.getActiveKey(),
+            model: candidateModel,
+            inputTokens: u.input_tokens || u.prompt_token_count || 0,
+            outputTokens: u.output_tokens || u.candidates_token_count || 0,
+            totalTokens: u.total_tokens || u.total_token_count || 0,
+            requests: 1,
+          });
           return { interaction, usedModel: candidateModel, customEnabled };
         } catch (err) {
           lastErr = err;

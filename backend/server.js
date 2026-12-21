@@ -31,6 +31,8 @@ const {
 const { GraphAutomationRunner } = require('./graph-runner');
 const { getToolDeclarations, createAutomationExecutor } = require('./tools');
 const { LiveSessionManager, createEphemeralToken } = require('./live-session');
+const { apiKeyPool } = require('./api-key-pool');
+const { memoryManager, reminderManager } = require('./memory-reminders');
 const {
   getOmarchyTheme,
   watchOmarchyTheme,
@@ -462,7 +464,7 @@ function createAutomationBackend({
 
   const cuRunner = new GraphAutomationRunner({
     ai: cuAi,
-    getAi: () => getCachedGenAIClient(GoogleGenAI, { apiKey: resolveGeminiApiKey() }),
+    getAi: () => getCachedGenAIClient(GoogleGenAI, { apiKey: apiKeyPool.getActiveKey() || resolveGeminiApiKey() }),
     model: serverLiveConfig.cuModel,
     maxTurns: 28,
     dbPath,
@@ -520,6 +522,14 @@ function createAutomationBackend({
       broadcastToClients({ type: 'omarchy_theme', theme });
     });
   }
+
+  reminderManager.startLoop((rem) => {
+    broadcastToClients({ type: 'reminder_fired', reminder: rem });
+    notifyLiveSessions(
+      `[Reminder Due] "${rem.name}": ${rem.instructions}. Briefly notify the user aloud.`,
+      { turnComplete: true }
+    );
+  });
 
   // Dedicated Live session manager for remote Android / ngrok-like /bridge audio & control
   let bridgeLiveState = 'off'; // off | connecting | listening | speaking | thinking | error
@@ -1073,7 +1083,7 @@ function createAutomationBackend({
     };
 
     manager = new LiveSessionManager({
-      systemInstruction: AUTOMATION_SYSTEM_PROMPT,
+      systemInstruction: `${AUTOMATION_SYSTEM_PROMPT}${memoryManager.formatPromptContext()}`,
       initialConfig: serverLiveConfig,
       getTools: () => getToolDeclarations(),
       executeTool: executeTrackedTool,
@@ -1358,7 +1368,58 @@ function createAutomationBackend({
         sounds: listWakewordSounds(),
         status: readWakewordStatus(),
       },
+      usage: apiKeyPool.getPublicSummary(),
+      memoriesCount: memoryManager.items.length,
+      remindersCount: reminderManager.items.filter((r) => r.enabled).length,
     });
+  });
+
+  app.get('/api/usage', (req, res) => {
+    res.json({ success: true, usage: apiKeyPool.getPublicSummary() });
+  });
+
+  app.post('/api/keys/add', (req, res) => {
+    try {
+      const usage = apiKeyPool.addKey(req.body || {});
+      broadcastToClients({ type: 'usage_state', usage });
+      res.json({ success: true, usage });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/keys/select', (req, res) => {
+    try {
+      const usage = apiKeyPool.selectKey(String(req.body?.id || ''));
+      broadcastToClients({ type: 'usage_state', usage });
+      res.json({ success: true, usage });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/keys/remove', (req, res) => {
+    try {
+      const usage = apiKeyPool.removeKey(String(req.body?.id || ''));
+      broadcastToClients({ type: 'usage_state', usage });
+      res.json({ success: true, usage });
+    } catch (err) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/keys/reset', (req, res) => {
+    const usage = apiKeyPool.resetUsage(req.body?.id || null);
+    broadcastToClients({ type: 'usage_state', usage });
+    res.json({ success: true, usage });
+  });
+
+  app.get('/api/memories', (req, res) => {
+    res.json({ success: true, ...memoryManager.list() });
+  });
+
+  app.get('/api/reminders', (req, res) => {
+    res.json({ success: true, ...reminderManager.list({ include_disabled: true }) });
   });
 
   app.get('/api/live/config', (req, res) => {

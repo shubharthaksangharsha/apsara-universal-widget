@@ -32,6 +32,7 @@ const {
   resolveGeminiApiKey,
   getCachedGenAIClient,
 } = require('./models');
+const { apiKeyPool } = require('./api-key-pool');
 
 const START_SENSITIVITY_MAP = {
   HIGH: StartSensitivity.START_SENSITIVITY_HIGH,
@@ -666,6 +667,21 @@ class LiveSessionManager {
           this.emit({ type: 'audio', data: ev.data, mimeType: 'audio/pcm;rate=24000' });
         }
         break;
+      case 'interaction.usage':
+      case 'usage': {
+        const u = ev.usage || ev.interaction?.usage || ev;
+        if (u) {
+          apiKeyPool.recordUsage({
+            apiKey: this._activeApiKey,
+            model: this.activeModel || this.config.model,
+            inputTokens: u.input_tokens || u.prompt_token_count || 0,
+            outputTokens: u.output_tokens || u.candidates_token_count || 0,
+            totalTokens: u.total_tokens || u.total_token_count || 0,
+          });
+          this.emit({ type: 'usage_updated', usage: apiKeyPool.getPublicSummary() });
+        }
+        break;
+      }
       case 'output.transcript.start': {
         const tid = ev.transcript_id || 'default';
         const role = ev.source === 'user' ? 'user' : 'assistant';
@@ -844,10 +860,11 @@ class LiveSessionManager {
     if (this.connecting) return;
     this.updateConfig(overrideConfig);
 
-    const apiKey = resolveGeminiApiKey();
+    const apiKey = apiKeyPool.getActiveKey() || resolveGeminiApiKey();
     if (!apiKey) {
       throw new Error('GEMINI_API_KEY is not configured');
     }
+    this._activeApiKey = apiKey;
 
     this.closingIntentionally = false;
     this.setupCompleted = false;
@@ -894,12 +911,16 @@ class LiveSessionManager {
             capabilities: this.activeCaps,
             config: this.getPublicConfig(),
           });
+          apiKeyPool.recordUsage({ apiKey, model: this.activeModel, requests: 1 });
+          this.emit({ type: 'usage_updated', usage: apiKeyPool.getPublicSummary() });
           return this.getPublicConfig();
         } catch (err) {
           const msg = err.message || '';
           if (/429|rate limit|quota/i.test(msg)) {
             const ttl = /per day/i.test(msg) ? 300000 : 12000;
             this.rateLimitedUntil.set(candidateModel, Date.now() + ttl);
+            apiKeyPool.markExhausted(apiKey, msg, /per day/i.test(msg) ? 3600000 : 15000);
+            this.emit({ type: 'usage_updated', usage: apiKeyPool.getPublicSummary() });
           }
           const hasGoogleSearch = (typeof this.getTools === 'function' ? this.getTools() : []).some(
             (t) => t && t.googleSearch
@@ -1043,6 +1064,18 @@ class LiveSessionManager {
 
     if (message.toolCall?.functionCalls) {
       this._handleFunctionCalls(message.toolCall.functionCalls);
+    }
+
+    if (message.usageMetadata) {
+      const um = message.usageMetadata;
+      apiKeyPool.recordUsage({
+        apiKey: this._activeApiKey,
+        model: this.activeModel || this.config.model,
+        inputTokens: um.promptTokenCount || 0,
+        outputTokens: um.responseTokenCount || um.candidatesTokenCount || 0,
+        totalTokens: um.totalTokenCount || 0,
+      });
+      this.emit({ type: 'usage_updated', usage: apiKeyPool.getPublicSummary() });
     }
 
     const sc = message.serverContent;

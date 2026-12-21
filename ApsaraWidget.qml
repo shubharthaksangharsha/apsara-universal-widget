@@ -71,6 +71,7 @@ Item {
   property int duckedCount: 0
   property var audioSources: []
   property var audioSinks: []
+  property var usageSummary: ({ totalTokensToday: 0, totalRequestsToday: 0, dailyTokenBudget: 1000000, byModel: {}, keys: [] })
   property var wakewordSounds: [
     { id: "play.wav", label: "Steam: play.wav" },
     { id: "chime_play.wav", label: "Chime: chime_play.wav" }
@@ -512,6 +513,9 @@ Item {
         if (msg.audio.sources) root.audioSources = msg.audio.sources
         if (msg.audio.sinks) root.audioSinks = msg.audio.sinks
       }
+      if (msg.usage) {
+        root.usageSummary = msg.usage
+      }
     } else if (ev === "voice_state") {
       root.voiceConnected = Boolean(msg.connected)
       root.voiceConnecting = Boolean(msg.connecting)
@@ -594,6 +598,8 @@ Item {
       if (msg.audio.duckedCount !== undefined) root.duckedCount = Number(msg.audio.duckedCount)
       if (msg.audio.sources) root.audioSources = msg.audio.sources
       if (msg.audio.sinks) root.audioSinks = msg.audio.sinks
+    } else if (ev === "usage_state" && msg.usage) {
+      root.usageSummary = msg.usage
     } else if (ev === "close_widget") {
       root.showTranscriptCard = false
       root.transcriptExpanded = false
@@ -1470,6 +1476,224 @@ Item {
                           anchors.fill: parent
                           cursorShape: Qt.PointingHandCursor
                           onClicked: root.sendCtl({ cmd: "set_audio_sink", name: modelData.name })
+                        }
+                      }
+                    }
+                  }
+
+                  Text {
+                    text: "TOKEN USAGE & API KEYS"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: 10
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  Rectangle {
+                    width: parent.width
+                    implicitHeight: usageCol.implicitHeight + Commons.Style.space(12)
+                    radius: Math.max(6, root.panelRadius - 2)
+                    color: Qt.rgba(1, 1, 1, 0.03)
+                    border.width: 1
+                    border.color: root.surfaceBorder
+
+                    Column {
+                      id: usageCol
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.top: parent.top
+                      anchors.margins: Commons.Style.space(6)
+                      spacing: Commons.Style.space(6)
+
+                      RowLayout {
+                        width: parent.width
+                        Text {
+                          Layout.fillWidth: true
+                          text: "Today: " + (root.usageSummary.totalTokensToday || 0) + " tok · " + (root.usageSummary.totalRequestsToday || 0) + " req"
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.caption
+                          font.bold: true
+                          color: root.surfaceText
+                        }
+                        Rectangle {
+                          width: resetLbl.implicitWidth + 10
+                          height: 18
+                          radius: 4
+                          color: Qt.rgba(1, 1, 1, 0.07)
+                          Text {
+                            id: resetLbl
+                            anchors.centerIn: parent
+                            text: "Reset"
+                            textFormat: Text.PlainText
+                            font.family: Commons.Style.font.family
+                            font.pixelSize: 9
+                            color: Commons.Color.muted
+                          }
+                          MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.sendCtl({ cmd: "reset_api_usage", payload: {} })
+                          }
+                        }
+                      }
+
+                      // Per-model breakdown (Live & CU/Other)
+                      Text {
+                        width: parent.width
+                        visible: root.usageSummary.byModel && Object.keys(root.usageSummary.byModel).length > 0
+                        wrapMode: Text.WordWrap
+                        text: {
+                          var bm = root.usageSummary.byModel || {}
+                          var parts = []
+                          for (var k in bm) {
+                            parts.push(k.replace("gemini-", "") + ": " + (bm[k].totalTokens || 0) + "t/" + (bm[k].requests || 0) + "r")
+                          }
+                          return parts.join("  |  ")
+                        }
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: 9
+                        color: Commons.Color.muted
+                      }
+
+                      // Multi-key list with Green / Yellow / Red quota bar
+                      Repeater {
+                        model: root.usageSummary.keys || []
+                        delegate: Rectangle {
+                          width: parent.width
+                          height: 36
+                          radius: 5
+                          color: modelData.active ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.14) : Qt.rgba(1, 1, 1, 0.04)
+                          border.width: 1
+                          border.color: modelData.tier === "red" ? "#ef4444" : (modelData.tier === "yellow" ? "#facc15" : (modelData.active ? Commons.Color.accent : root.surfaceBorder))
+
+                          Column {
+                            anchors.fill: parent
+                            anchors.margins: 5
+                            spacing: 4
+
+                            RowLayout {
+                              width: parent.width
+                              spacing: 4
+                              Text {
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                text: (modelData.active ? "● " : "") + modelData.label + " (" + modelData.masked + ")"
+                                textFormat: Text.PlainText
+                                font.family: Commons.Style.font.family
+                                font.pixelSize: 10
+                                font.bold: modelData.active
+                                color: modelData.tier === "red" ? "#fca5a5" : root.surfaceText
+                              }
+                              Text {
+                                text: modelData.exhausted ? "EXHAUSTED" : (modelData.pct + "%")
+                                textFormat: Text.PlainText
+                                font.family: Commons.Style.font.family
+                                font.pixelSize: 9
+                                font.bold: true
+                                color: modelData.tier === "red" ? "#ef4444" : (modelData.tier === "yellow" ? "#facc15" : "#34d399")
+                              }
+                              Text {
+                                visible: (root.usageSummary.keys || []).length > 1
+                                text: "✕"
+                                textFormat: Text.PlainText
+                                font.pixelSize: 9
+                                color: Commons.Color.muted
+                                MouseArea {
+                                  anchors.fill: parent
+                                  cursorShape: Qt.PointingHandCursor
+                                  onClicked: root.sendCtl({ cmd: "remove_api_key", payload: { id: modelData.id } })
+                                }
+                              }
+                            }
+
+                            // Green (<65%), Yellow (65-89%), Red (>=90% / exhausted) quota bar
+                            Rectangle {
+                              width: parent.width
+                              height: 4
+                              radius: 2
+                              color: Qt.rgba(1, 1, 1, 0.10)
+                              Rectangle {
+                                width: Math.max(4, parent.width * Math.min(1.0, Math.max(0.0, (modelData.pct || 0) / 100.0)))
+                                height: parent.height
+                                radius: 2
+                                color: modelData.tier === "red" ? "#ef4444" : (modelData.tier === "yellow" ? "#facc15" : "#34d399")
+                              }
+                            }
+                          }
+
+                          MouseArea {
+                            anchors.fill: parent
+                            anchors.rightMargin: 18
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.sendCtl({ cmd: "select_api_key", payload: { id: modelData.id } })
+                          }
+                        }
+                      }
+
+                      // Add new API key row
+                      RowLayout {
+                        width: parent.width
+                        spacing: 4
+                        TextField {
+                          id: keyLabelInput
+                          Layout.preferredWidth: 72
+                          height: 24
+                          placeholderText: "Label"
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: 10
+                          color: root.surfaceText
+                          background: Rectangle {
+                            radius: 4
+                            color: Qt.rgba(1, 1, 1, 0.06)
+                            border.width: 1
+                            border.color: root.surfaceBorder
+                          }
+                        }
+                        TextField {
+                          id: keyValInput
+                          Layout.fillWidth: true
+                          height: 24
+                          placeholderText: "AIza... (add Gemini API key)"
+                          echoMode: TextInput.Password
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: 10
+                          color: root.surfaceText
+                          background: Rectangle {
+                            radius: 4
+                            color: Qt.rgba(1, 1, 1, 0.06)
+                            border.width: 1
+                            border.color: root.surfaceBorder
+                          }
+                        }
+                        Rectangle {
+                          width: 36
+                          height: 24
+                          radius: 4
+                          color: Commons.Color.accent
+                          Text {
+                            anchors.centerIn: parent
+                            text: "Add"
+                            textFormat: Text.PlainText
+                            font.family: Commons.Style.font.family
+                            font.pixelSize: 10
+                            font.bold: true
+                            color: Commons.Color.background
+                          }
+                          MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                              var k = String(keyValInput.text || "").trim()
+                              if (k.length >= 12) {
+                                root.sendCtl({ cmd: "add_api_key", payload: { label: String(keyLabelInput.text || "").trim(), key: k } })
+                                keyValInput.text = ""
+                                keyLabelInput.text = ""
+                              }
+                            }
+                          }
                         }
                       }
                     }

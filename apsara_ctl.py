@@ -1112,6 +1112,9 @@ class ApsaraDaemon:
                 elif mtype == "omarchy_theme":
                     emit({"event": "omarchy_theme", "theme": msg.get("theme")})
 
+                elif mtype == "usage_state":
+                    emit({"event": "usage_state", "usage": msg.get("usage")})
+
                 elif mtype == "tool_call":
                     emit({"event": "activity", "role": "tool", "badge": "TOOL", "text": f"Running {msg.get('name')}"})
 
@@ -1340,14 +1343,17 @@ class ApsaraDaemon:
             live_cfg = snap.get("live")
             automation_state = snap.get("automation") or {}
             wakeword_cfg = snap.get("wakeword")
+            usage_data = snap.get("usage")
         else:
             health = http_json("GET", "/health", timeout=4.0)
             live = http_json("GET", "/api/live/config", timeout=4.0)
             auto_res = http_json("GET", "/api/automation/status", timeout=4.0)
             wakeword = http_json("GET", "/api/wakeword", timeout=4.0)
+            usage_res = http_json("GET", "/api/usage", timeout=4.0)
             live_cfg = live if live.get("success") else None
             automation_state = auto_res.get("automation") or {}
             wakeword_cfg = wakeword if wakeword.get("success") else None
+            usage_data = usage_res.get("usage") if usage_res.get("success") else None
 
         if isinstance(live_cfg, dict) and isinstance(live_cfg.get("config"), dict):
             lc = live_cfg["config"]
@@ -1370,6 +1376,7 @@ class ApsaraDaemon:
             "automation": automation_state,
             "wakeword": wakeword_cfg,
             "audio": audio_state,
+            "usage": usage_data,
         })
 
     @staticmethod
@@ -1485,6 +1492,18 @@ class ApsaraDaemon:
             ws = self.ws
             if ws and not ws.closed:
                 self._spawn(ws.send_json, {"type": "activity_end"})
+        elif cmd in ("add_api_key", "select_api_key", "remove_api_key", "reset_api_usage"):
+            def _key_op() -> None:
+                route = {
+                    "add_api_key": "/api/keys/add",
+                    "select_api_key": "/api/keys/select",
+                    "remove_api_key": "/api/keys/remove",
+                    "reset_api_usage": "/api/keys/reset",
+                }[cmd]
+                res = http_json("POST", route, msg.get("payload") or {}, timeout=4.0)
+                if res.get("success") and res.get("usage"):
+                    emit({"event": "usage_state", "usage": res.get("usage")})
+            self._spawn(_key_op)
         elif cmd == "set_live_config":
             patch = msg.get("config") or {}
             no_reconnect_keys = {"cuModel", "audioDucking", "duckVolumePct"}
