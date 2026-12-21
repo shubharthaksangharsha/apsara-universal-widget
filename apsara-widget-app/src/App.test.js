@@ -1,8 +1,8 @@
 import { render, screen } from '@testing-library/react';
 import App from './App';
 
-test('renders learn react link', () => {
+test('renders Apsara Automation widget controls', () => {
   render(<App />);
-  const linkElement = screen.getByText(/learn react/i);
-  expect(linkElement).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /start apsara voice automation/i })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: /automation settings/i })).toBeInTheDocument();
 });

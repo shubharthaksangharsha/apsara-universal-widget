@@ -298,43 +298,29 @@ class ApsaraDaemon:
         self.bye_turn_done = threading.Event()
         self.pending_wake_greeting = False
         self.interaction_in_progress = False
-        self._agent_sig: dict[str, tuple] = {}
+        self._cu_sig: tuple = ()
         self._mon_cache_ts = 0.0
         self._mon_cache_name: str | None = None
         self._mon_cache_scale: str | None = None
 
     @staticmethod
-    def _agent_signature(ag: dict | None) -> tuple:
-        if not isinstance(ag, dict):
+    def _cu_signature(cu: dict | None) -> tuple:
+        if not isinstance(cu, dict):
             return ()
+        steps = cu.get("steps") or []
+        last = steps[-1] if steps else {}
+        gate = cu.get("pendingGate") or {}
         return (
-            ag.get("status"),
-            ag.get("thoughtLength") if isinstance(ag.get("thoughtLength"), int) else len(ag.get("thoughtSummary") or ""),
-            ag.get("outputLength") if isinstance(ag.get("outputLength"), int) else len(ag.get("outputText") or ""),
-            ag.get("error") or "",
+            cu.get("taskId") or "",
+            cu.get("status") or "idle",
+            cu.get("currentNode") or "idle",
+            bool(cu.get("takeControl")),
+            int(cu.get("jevCount") or 0),
+            len(steps),
+            last.get("status") if isinstance(last, dict) else "",
+            gate.get("gateId") if isinstance(gate, dict) else "",
+            bool(cu.get("previewBase64")),
         )
-
-    @staticmethod
-    def _compact_agent(ag: dict | None) -> dict | None:
-        if not isinstance(ag, dict):
-            return ag
-        out = ag.get("outputText") or ""
-        th = ag.get("thoughtSummary") or ""
-        if len(out) <= 400 and len(th) <= 1800:
-            return ag
-        copy = dict(ag)
-        if len(out) > 400:
-            copy["outputText"] = out[:400]
-            copy.setdefault("outputLength", len(out))
-        if len(th) > 1800:
-            copy["thoughtSummary"] = th[-1800:]
-            copy.setdefault("thoughtLength", len(th))
-        return copy
-
-    def _prune_agent_sigs(self, agents_list: list) -> None:
-        keep = {ag["id"] for ag in agents_list if isinstance(ag, dict) and ag.get("id")}
-        for k in [k for k in self._agent_sig if k not in keep]:
-            self._agent_sig.pop(k, None)
 
     def _spawn(self, target, *args) -> None:
         threading.Thread(target=target, args=args, daemon=True).start()
@@ -695,7 +681,13 @@ class ApsaraDaemon:
                     cfg = msg.get("config") or {}
                     if "proactiveVideo" in cfg:
                         self.proactive_video = bool(cfg.get("proactiveVideo"))
-                    emit({"event": "live_config", "config": cfg, "models": msg.get("models"), "voices": msg.get("voices")})
+                    emit({
+                        "event": "live_config",
+                        "config": cfg,
+                        "models": msg.get("models"),
+                        "cuModels": msg.get("cuModels"),
+                        "voices": msg.get("voices"),
+                    })
 
                 elif mtype == "gemini_message":
                     data = msg.get("data") or {}
@@ -740,11 +732,10 @@ class ApsaraDaemon:
                     self.interaction_in_progress = (st_val in ("IN_PROGRESS", "THINKING", "PROCESSING"))
                     emit({"event": "interaction_status", "status": st_val})
 
-                elif mtype in ("agent_started", "agent_update"):
-                    ag = msg.get("agent")
-                    if isinstance(ag, dict) and ag.get("id"):
-                        self._agent_sig[ag["id"]] = self._agent_signature(ag)
-                    emit({"event": "agent_update", "agent": self._compact_agent(ag)})
+                elif mtype in ("cu_started", "cu_cu_model", "cu_node", "cu_thought", "cu_step", "cu_take_control", "cu_preview", "cu_gate", "cu_done", "automation_state"):
+                    if mtype == "automation_state" and isinstance(msg.get("automation"), dict):
+                        self._cu_sig = self._cu_signature(msg["automation"])
+                    emit({"event": "cu_event", "payload": msg})
 
                 elif mtype == "omarchy_theme":
                     emit({"event": "omarchy_theme", "theme": msg.get("theme")})
@@ -905,36 +896,28 @@ class ApsaraDaemon:
                 time.sleep(0.35)
 
     def refresh_snapshot(self) -> None:
-        snap = http_json("GET", "/api/snapshot?compact=1&limit=20", timeout=5.0)
+        snap = http_json("GET", "/api/snapshot", timeout=5.0)
         if snap.get("success") and isinstance(snap.get("health"), dict):
             health = snap["health"]
             live_cfg = snap.get("live")
-            agents_list = snap.get("agents") or []
-            tools_list = snap.get("tools") or []
+            automation_state = snap.get("automation") or {}
             wakeword_cfg = snap.get("wakeword")
         else:
             health = http_json("GET", "/health", timeout=4.0)
             live = http_json("GET", "/api/live/config", timeout=4.0)
-            agents = http_json("GET", "/api/agents?compact=1&limit=20", timeout=4.0)
-            tools = http_json("GET", "/api/tools", timeout=4.0)
+            auto_res = http_json("GET", "/api/automation/status", timeout=4.0)
             wakeword = http_json("GET", "/api/wakeword", timeout=4.0)
             live_cfg = live if live.get("success") else None
-            agents_list = agents.get("agents", []) if agents.get("success") else []
-            tools_list = tools.get("tools", []) if tools.get("success") else []
+            automation_state = auto_res.get("automation") or {}
             wakeword_cfg = wakeword if wakeword.get("success") else None
 
-        agents_list = [self._compact_agent(ag) for ag in agents_list if isinstance(ag, dict)]
-        for ag in agents_list:
-            if ag.get("id"):
-                self._agent_sig[ag["id"]] = self._agent_signature(ag)
-        self._prune_agent_sigs(agents_list)
+        self._cu_sig = self._cu_signature(automation_state)
         emit({
             "event": "snapshot",
             "backendOnline": health.get("status") == "ok",
             "health": health,
             "live": live_cfg,
-            "agents": agents_list,
-            "tools": tools_list,
+            "automation": automation_state,
             "wakeword": wakeword_cfg,
         })
 
@@ -962,21 +945,70 @@ class ApsaraDaemon:
                 return
             emit({"event": "activity", "role": "user", "badge": "YOU", "text": text})
             ws = self.ws
-            if ws and not ws.closed:
+            direct = bool(msg.get("direct"))
+            if ws and not ws.closed and not direct:
                 self._spawn(ws.send_json, {"type": "text", "text": text})
             else:
-                def _ask():
-                    emit({"event": "interaction_status", "status": "THINKING"})
-                    res = http_json("POST", "/api/ask", {
-                        "model": msg.get("model") or "gemini-4-hydrogen",
-                        "prompt": text,
-                    }, timeout=60.0)
-                    emit({"event": "interaction_status", "status": "IDLE"})
-                    if res.get("success") and res.get("outputText"):
-                        emit({"event": "activity", "role": "assistant", "badge": res.get("model", "G4"), "text": res["outputText"]})
+                def _start_auto():
+                    payload = {"goal": text}
+                    if msg.get("model"):
+                        payload["model"] = msg.get("model")
+                    res = http_json("POST", "/api/automation/start", payload, timeout=10.0)
+                    if res.get("success") and isinstance(res.get("automation"), dict):
+                        emit({"event": "cu_event", "payload": {"type": "automation_state", "automation": res["automation"]}})
+                        self.poll_wake.set()
+                    elif not res.get("success"):
+                        emit({"event": "error", "message": res.get("error", "Automation failed to start")})
+                self._spawn(_start_auto)
+        elif cmd == "run_automation":
+            goal = str(msg.get("goal") or "").strip()
+            if not goal:
+                return
+            model = msg.get("model")
+            ws = self.ws
+            if ws and not ws.closed:
+                self._spawn(ws.send_json, {"type": "run_automation", "goal": goal, **({"model": model} if model else {})})
+            else:
+                def _launch_cu():
+                    payload = {"goal": goal}
+                    if model:
+                        payload["model"] = model
+                    res = http_json("POST", "/api/automation/start", payload, timeout=10.0)
+                    if res.get("success") and isinstance(res.get("automation"), dict):
+                        emit({"event": "cu_event", "payload": {"type": "automation_state", "automation": res["automation"]}})
+                        self.poll_wake.set()
                     else:
-                        emit({"event": "error", "message": res.get("error", "Ask failed")})
-                self._spawn(_ask)
+                        emit({"event": "error", "message": res.get("error", "Automation start failed")})
+                self._spawn(_launch_cu)
+        elif cmd == "stop_automation":
+            reason = msg.get("reason") or "Stopped by user"
+            ws = self.ws
+            if ws and not ws.closed:
+                self._spawn(ws.send_json, {"type": "stop_automation", "reason": reason})
+            else:
+                self._spawn(lambda: http_json("POST", "/api/automation/stop", {"reason": reason}, timeout=5.0))
+        elif cmd == "take_control":
+            reason = msg.get("reason") or "User clicked Take Control"
+            ws = self.ws
+            if ws and not ws.closed:
+                self._spawn(ws.send_json, {"type": "take_control", "reason": reason})
+            else:
+                self._spawn(lambda: http_json("POST", "/api/automation/take-control", {"reason": reason}, timeout=5.0))
+        elif cmd == "hand_back_control":
+            note = msg.get("note") or "User handed control back to Gemini"
+            ws = self.ws
+            if ws and not ws.closed:
+                self._spawn(ws.send_json, {"type": "hand_back_control", "note": note})
+            else:
+                self._spawn(lambda: http_json("POST", "/api/automation/hand-back", {"note": note}, timeout=5.0))
+        elif cmd == "reply_gate":
+            gate_id = str(msg.get("gateId") or "")
+            approved = bool(msg.get("approved"))
+            ws = self.ws
+            if ws and not ws.closed:
+                self._spawn(ws.send_json, {"type": "automation_gate_reply", "gateId": gate_id, "approved": approved})
+            else:
+                self._spawn(lambda: http_json("POST", "/api/automation/gate", {"gateId": gate_id, "approved": approved}, timeout=5.0))
         elif cmd == "ptt_start":
             ws = self.ws
             if ws and not ws.closed:
@@ -999,40 +1031,6 @@ class ApsaraDaemon:
                 if res.get("success") and res.get("config"):
                     emit({"event": "live_config", "config": res.get("config")})
             self._spawn(_update_live)
-        elif cmd == "run_agent":
-            def _launch():
-                payload = {
-                    "model": msg.get("model") or "gemini-4-hydrogen",
-                    "prompt": msg.get("prompt") or "",
-                    "source": "omarchy-qml",
-                }
-                if msg.get("thinkingLevel"):
-                    payload["thinkingLevel"] = msg["thinkingLevel"]
-                res = http_json("POST", "/api/agents", payload)
-                if res.get("success") and res.get("agent"):
-                    ag = res["agent"]
-                    if ag.get("id"):
-                        self._agent_sig[ag["id"]] = self._agent_signature(ag)
-                    emit({"event": "agent_update", "agent": self._compact_agent(ag)})
-                    self.poll_wake.set()
-                elif res.get("error"):
-                    emit({"event": "error", "message": res["error"]})
-            self._spawn(_launch)
-        elif cmd == "cancel_agent":
-            tid = msg.get("taskId")
-            if tid:
-                def _cancel():
-                    res = http_json("POST", f"/api/agents/{urllib.parse.quote(str(tid))}/cancel", {})
-                    if res.get("success") and res.get("agent"):
-                        emit({"event": "agent_update", "agent": self._compact_agent(res["agent"])})
-                self._spawn(_cancel)
-        elif cmd == "update_tool":
-            tools_patch = msg.get("tools") or {}
-            def _upd_tools():
-                res = http_json("POST", "/api/tools/update", {"tools": tools_patch})
-                if res.get("success"):
-                    emit({"event": "tools_updated", "tools": res.get("tools", [])})
-            self._spawn(_upd_tools)
         elif cmd == "set_wakeword":
             patch = msg.get("config") or {}
             def _upd_wake():
@@ -1054,43 +1052,33 @@ class ApsaraDaemon:
     def run(self) -> None:
         emit({"event": "ready"})
         self._spawn(self.refresh_snapshot)
-        # Periodic diff poll only while UI is open or background agents are active
         def _poll():
-            has_active_agent = False
+            cu_running = False
             offline_streak = 0
             while self.running:
-                if self.voice_active or (not self.ui_open and not has_active_agent):
+                if self.voice_active or (not self.ui_open and not cu_running):
                     self.poll_wake.wait(timeout=10.0)
                     self.poll_wake.clear()
                     continue
-                wait_s = 0.7 if has_active_agent else (5.0 if offline_streak >= 2 else 2.5)
+                wait_s = 0.65 if cu_running else (5.0 if offline_streak >= 2 else 2.2)
                 if self.poll_wake.wait(timeout=wait_s):
                     self.poll_wake.clear()
                 if not self.running:
                     break
-                if self.voice_active or (not self.ui_open and not has_active_agent):
+                if self.voice_active or (not self.ui_open and not cu_running):
                     continue
-                agents = http_json("GET", "/api/agents?compact=1&limit=20", timeout=2.0)
-                if agents.get("success"):
+                res = http_json("GET", "/api/automation/status", timeout=2.5)
+                if res.get("success") and isinstance(res.get("automation"), dict):
                     offline_streak = 0
-                    agents_list = [self._compact_agent(ag) for ag in agents.get("agents", []) if isinstance(ag, dict)]
-                    has_active_agent = any(a.get("status") in ("queued", "in_progress") for a in agents_list)
-                    changed = False
-                    for ag in reversed(agents_list):
-                        aid = ag.get("id")
-                        if not aid:
-                            continue
-                        sig = self._agent_signature(ag)
-                        if self._agent_sig.get(aid) != sig:
-                            self._agent_sig[aid] = sig
-                            changed = True
-                            emit({"event": "agent_update", "agent": ag})
-                    self._prune_agent_sigs(agents_list)
-                    if changed:
-                        emit({"event": "agents_snapshot", "agents": agents_list})
+                    auto = res["automation"]
+                    cu_running = auto.get("status") in ("running", "awaiting_approval", "take_control")
+                    sig = self._cu_signature(auto)
+                    if sig != self._cu_sig:
+                        self._cu_sig = sig
+                        emit({"event": "cu_event", "payload": {"type": "automation_state", "automation": auto}})
                 else:
                     offline_streak = min(offline_streak + 1, 5)
-                    has_active_agent = False
+                    cu_running = False
         self._spawn(_poll)
 
         try:
@@ -1112,27 +1100,30 @@ class ApsaraDaemon:
 # ==================== Headless JSON CLI (`api`) ====================
 
 def run_api_cli(args: list[str]) -> int:
-    sub = args[0] if args else "tools"
+    sub = args[0] if args else "status"
     rest = args[1:]
 
-    if sub == "tools":
-        tools_res = http_json("GET", "/api/tools")
+    if sub == "help":
         print(json.dumps({
             "ok": True,
             "service": "apsara.widget",
+            "mode": "automation-only",
             "commands": [
                 "api status",
-                "api ask <prompt> [model]",
-                "api agent start <prompt> [model]",
-                "api agent list",
-                "api agent get <taskId>",
-                "api agent cancel <taskId>",
+                "api automation status",
+                "api automation start <goal> [cuModel]",
+                "api automation stop [reason]",
+                "api automation take-control [reason]",
+                "api automation hand-back [note]",
+                "api automation threads",
+                "api automation resume [threadId]",
+                "api automation gate <gateId> <approve|deny>",
                 "api live get",
                 "api live set <jsonPatch>",
+                "api wakeword get",
                 "api omarchy theme",
                 "api omarchy status",
             ],
-            "backend": tools_res,
         }, indent=2))
         return 0
 
@@ -1141,36 +1132,49 @@ def run_api_cli(args: list[str]) -> int:
         print(json.dumps({"ok": health.get("status") == "ok", **health}, indent=2))
         return 0 if health.get("status") == "ok" else 1
 
-    if sub == "ask":
-        if not rest:
-            print(json.dumps({"ok": False, "error": "Usage: api ask <prompt> [model]"}))
-            return 1
-        prompt = rest[0]
-        model = rest[1] if len(rest) > 1 else "gemini-4-hydrogen"
-        res = http_json("POST", "/api/ask", {"model": model, "prompt": prompt}, timeout=120.0)
-        print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
-        return 0 if res.get("success") else 1
-
-    if sub == "agent":
-        act = rest[0] if rest else "list"
-        if act == "list":
-            res = http_json("GET", "/api/agents")
+    if sub == "automation":
+        act = rest[0] if rest else "status"
+        if act == "status":
+            res = http_json("GET", "/api/automation/status")
             print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
-            return 0
+            return 0 if res.get("success") else 1
         if act == "start":
             if len(rest) < 2:
-                print(json.dumps({"ok": False, "error": "Usage: api agent start <prompt> [model]"}))
+                print(json.dumps({"ok": False, "error": "Usage: api automation start <goal> [cuModel]"}))
                 return 1
-            model = rest[2] if len(rest) > 2 else "gemini-4-hydrogen"
-            res = http_json("POST", "/api/agents", {"model": model, "prompt": rest[1], "source": "cli"})
+            payload = {"goal": rest[1]}
+            if len(rest) > 2:
+                payload["model"] = rest[2]
+            res = http_json("POST", "/api/automation/start", payload)
             print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
             return 0 if res.get("success") else 1
-        if act == "get" and len(rest) > 1:
-            res = http_json("GET", f"/api/agents/{urllib.parse.quote(rest[1])}")
+        if act == "stop":
+            reason = rest[1] if len(rest) > 1 else "Stopped by CLI"
+            res = http_json("POST", "/api/automation/stop", {"reason": reason})
             print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
             return 0 if res.get("success") else 1
-        if act == "cancel" and len(rest) > 1:
-            res = http_json("POST", f"/api/agents/{urllib.parse.quote(rest[1])}/cancel", {})
+        if act == "gate" and len(rest) >= 3:
+            approved = rest[2].lower() in ("1", "true", "yes", "approve", "approved")
+            res = http_json("POST", "/api/automation/gate", {"gateId": rest[1], "approved": approved})
+            print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
+            return 0 if res.get("success") else 1
+        if act == "take-control":
+            reason = rest[1] if len(rest) > 1 else "CLI requested Take Control"
+            res = http_json("POST", "/api/automation/take-control", {"reason": reason})
+            print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
+            return 0 if res.get("success") else 1
+        if act == "hand-back":
+            note = rest[1] if len(rest) > 1 else "CLI handed control back"
+            res = http_json("POST", "/api/automation/hand-back", {"note": note})
+            print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
+            return 0 if res.get("success") else 1
+        if act == "threads":
+            res = http_json("GET", "/api/automation/threads")
+            print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
+            return 0 if res.get("success") else 1
+        if act == "resume":
+            payload = {"threadId": rest[1]} if len(rest) > 1 else {}
+            res = http_json("POST", "/api/automation/resume", payload)
             print(json.dumps({"ok": bool(res.get("success")), **res}, indent=2))
             return 0 if res.get("success") else 1
 

@@ -1,9 +1,9 @@
 /**
- * Apsara Universal Widget — Gemini Model Registry & Capabilities
+ * Apsara Automation Widget — Gemini Model Registry & Capabilities
  *
  * Uses Gemini 4 Live (`gemini-4-live`) as primary with automatic fallback to
- * Gemini 3.1 Live (`gemini-3.1-flash-live-preview`), plus Gemini 4 models &
- * managed agents for background execution.
+ * Gemini 3.1 Live (`gemini-3.1-flash-live-preview`), plus Gemini 4 Computer Use
+ * models (`gemini-4-hydrogen` primary + automatic fallbacks) for desktop control.
  */
 
 const fs = require('fs');
@@ -23,129 +23,189 @@ const AVAILABLE_VOICES = [
 
 const LIVE_MODELS = [
   {
+    id: 'gemini-live-1',
+    label: 'Gemini Live 1',
+    description: 'Primary hybrid voice model that speaks & listens live while tasks run',
+    badge: 'HYBRID',
+  },
+  {
+    id: 'gemini-live-duplex-1',
+    label: 'Gemini Live Duplex 1',
+    description: 'Continuous full-duplex see/hear/speak peer voice stream',
+    badge: 'DUPLEX',
+  },
+  {
     id: 'gemini-4-live',
     label: 'Gemini 4 Live',
-    description: 'Primary real-time native audio & vision Live model',
-    badge: 'PRIMARY',
+    description: 'Unified Bidi Live voice + background reasoning model',
+    badge: 'GEMINI 4',
+  },
+  {
+    id: 'gemini-3.8-live-extended-thinking',
+    label: '3.8 Live Thinking',
+    description: 'Background-reasoning Live voice model with spoken updates',
+    badge: 'THINKING',
+  },
+  {
+    id: 'gemini-3.8-live',
+    label: '3.8 Live',
+    description: 'Async non-blocking Live voice orchestrator',
+    badge: 'ASYNC',
   },
   {
     id: 'gemini-3.1-flash-live-preview',
-    label: 'Gemini 3.1 Live',
-    description: 'Fast real-time Live API model',
-    badge: 'LIVE',
+    label: '3.1 Live',
+    description: 'Fast synchronous Live failover model',
+    badge: 'FAILOVER',
   },
 ];
 
-const DEFAULT_LIVE_MODEL = 'gemini-4-live';
-const DEFAULT_BACKUP_LIVE_MODEL = 'gemini-3.1-flash-live-preview';
-
-const GEMINI4_MODELS = [
+const CU_MODELS = [
+  {
+    id: 'gemini-3.5-flash-lite',
+    label: '3.5 Flash Lite',
+    description: 'Ultra-fast low-cost default worker with hybrid auto-escalation',
+    badge: 'DEFAULT',
+  },
+  {
+    id: 'gemini-4-helium',
+    label: '4 Helium',
+    description: 'Fast Gen-4 frontier worker for hybrid escalation',
+    badge: 'HYBRID UP',
+  },
   {
     id: 'gemini-4-hydrogen',
     label: '4 Hydrogen',
-    kind: 'model',
-    description: 'Fast frontier coding & agentic model (1M context, thinking: low/medium/high/xhigh)',
-    defaultThinkingLevel: 'high',
-    supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+    description: 'Balanced frontier desktop Computer Use model',
+    badge: 'GEMINI 4',
   },
   {
     id: 'gemini-4-neon',
     label: '4 Neon',
-    kind: 'model',
-    description: 'Frontier intelligence with fast end-to-end completion (low/medium/high/xhigh)',
-    defaultThinkingLevel: 'high',
-    supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+    description: 'Frontier multimodal deep-reasoning Computer Use model',
+    badge: 'GEMINI 4',
   },
   {
     id: 'gemini-4-carbon',
     label: '4 Carbon',
-    kind: 'model',
-    description: 'Strongest reasoning model for architecture, hard debugging & science (low/medium/high)',
-    defaultThinkingLevel: 'medium',
-    supportedThinkingLevels: ['low', 'medium', 'high'],
+    description: 'Heavyweight frontier reasoning for complex visual UIs',
+    badge: 'HEAVY',
+  },
+  {
+    id: 'gemini-3.8-flash',
+    label: '3.8 Flash',
+    description: 'Reliable Flash Computer Use fallback model',
+    badge: 'FALLBACK',
   },
   {
     id: 'gemini-4-argon',
     label: '4 Argon',
-    kind: 'model',
-    description: 'Efficient Gemini 4 frontier reasoning with lower token spend (low/medium/high)',
-    defaultThinkingLevel: 'medium',
-    supportedThinkingLevels: ['low', 'medium', 'high'],
-  },
-  {
-    id: 'deep-research-preview-04-2026',
-    label: 'Deep Research',
-    kind: 'agent',
-    description: 'Autonomous web search, reading & cited research report agent',
-    defaultThinkingLevel: 'auto',
-    supportedThinkingLevels: ['auto'],
-  },
-  {
-    id: 'antigravity-preview-09-2026',
-    label: 'Antigravity Agent',
-    kind: 'agent',
-    description: 'Managed agent with remote Linux sandbox, code execution & file tools (Gemini 4 Hydrogen)',
-    defaultThinkingLevel: 'high',
-    supportedThinkingLevels: ['low', 'medium', 'high', 'xhigh'],
+    description: 'Efficient Gemini 4 frontier Computer Use model',
+    badge: 'GEMINI 4',
   },
 ];
 
-const DEFAULT_GEMINI4_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_LIVE_MODEL = 'gemini-live-1';
+const DEFAULT_BACKUP_LIVE_MODEL = 'gemini-4-live';
+const DEFAULT_CU_MODEL = 'gemini-3.5-flash-lite';
+const ESCALATION_CU_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-4-helium',
+  'gemini-4-hydrogen',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-3.8-flash',
+  'gemini-4-argon',
+];
 
-function normalizeAgentThinkingLevel(modelId = DEFAULT_GEMINI4_MODEL, requested = 'high') {
-  const spec = GEMINI4_MODELS.find((m) => m.id === modelId);
-  const allowed = spec?.supportedThinkingLevels || ['low', 'medium', 'high', 'xhigh'];
-  const clean = String(requested || spec?.defaultThinkingLevel || 'high').toLowerCase().trim();
-  if (allowed.includes(clean)) return clean;
-  if (clean === 'xhigh' && !allowed.includes('xhigh')) return 'high';
-  if (clean === 'minimal' || clean === 'off') return allowed.includes('low') ? 'low' : allowed[0];
-  return spec?.defaultThinkingLevel || 'high';
+function getCuEscalationChain(startModel = DEFAULT_CU_MODEL) {
+  const clean = normalizeCuModelId(startModel);
+  const startIdx = ESCALATION_CU_MODELS.indexOf(clean);
+  if (startIdx >= 0) {
+    return ESCALATION_CU_MODELS.slice(startIdx);
+  }
+  return [clean, ...ESCALATION_CU_MODELS.filter((m) => m !== clean)];
 }
 
 function normalizeLiveModelId(model = '') {
   const clean = String(model || DEFAULT_LIVE_MODEL).trim();
-  if (clean === 'gemini-3.1-flash-live-preview') return 'gemini-3.1-flash-live-preview';
-  return 'gemini-4-live';
+  if (LIVE_MODELS.some((m) => m.id === clean)) return clean;
+  if (clean.includes('live-duplex')) return 'gemini-live-duplex-1';
+  if (clean.includes('gemini-live-1')) return 'gemini-live-1';
+  if (clean.includes('3.8-live-extended')) return 'gemini-3.8-live-extended-thinking';
+  if (clean.includes('3.8-live')) return 'gemini-3.8-live';
+  if (clean.includes('3.1-flash-live')) return 'gemini-3.1-flash-live-preview';
+  if (clean.includes('4-live')) return 'gemini-4-live';
+  return DEFAULT_LIVE_MODEL;
+}
+
+function normalizeCuModelId(model = '') {
+  const clean = String(model || DEFAULT_CU_MODEL).trim();
+  if (CU_MODELS.some((m) => m.id === clean)) return clean;
+  return DEFAULT_CU_MODEL;
 }
 
 function detectLiveModelFamily(model = '') {
   const m = String(model || '').toLowerCase().trim();
+  if (m.includes('live-duplex')) return 'gemini-live-duplex';
+  if (m.includes('gemini-live-1')) return 'gemini-live-1';
+  if (m.includes('3.8-live-extended')) return 'gemini-3.8-ext';
+  if (m.includes('3.8-live')) return 'gemini-3.8-live';
   if (m.includes('3.1-flash-live')) return 'gemini-3.1';
   if (m.includes('2.5-flash-native-audio')) return 'gemini-2.5';
   return 'gemini-4-live';
 }
 
 /**
- * Capability matrix for each Live API family so session setup, thinking,
- * and tool behavior never send unsupported fields.
+ * Capability matrix for each Live API family so session setup, transport,
+ * thinking, and tool behavior never send unsupported fields.
  */
 function liveModelCapabilities(model) {
   const family = detectLiveModelFamily(model);
+  const isLive1 = family === 'gemini-live-1';
+  const isDuplex = family === 'gemini-live-duplex';
+  const isLiveInteractions = isLive1 || isDuplex;
   const is4Live = family === 'gemini-4-live';
+  const is38Ext = family === 'gemini-3.8-ext';
+  const is38Live = family === 'gemini-3.8-live';
   const is31 = family === 'gemini-3.1';
   const is25 = family === 'gemini-2.5';
 
   return {
     family,
+    transport: isLiveInteractions ? 'interactions' : 'bidi',
+    isLiveInteractions,
+    isLive1,
+    isDuplex,
     is4Live,
+    is38Ext,
+    is38Live,
     is31FlashLive: is31,
     is25Live: is25,
     syncOnly: is31,
-    asyncOnly: false,
-    supportsThinkingConfig: is4Live || is31 || is25,
-    thinkingUsesLevel: is4Live || is31,
-    thinkingMinimalAllowed: is4Live || is31,
-    supportsOffThinking: is4Live,
-    thinkingLevels: is4Live
-      ? ['off', 'minimal', 'low', 'medium', 'high']
-      : ['minimal', 'low', 'medium', 'high'],
-    supportsFunctionScheduling: is4Live || is25,
+    asyncOnly: isLiveInteractions || is38Ext,
+    supportsDiscreteInput: !isDuplex,
+    needsContinuousAudioKeepalive: isLiveInteractions,
+    supportsThinkingConfig: is4Live || is38Ext || isLive1 || is31 || is25,
+    thinkingUsesLevel: is4Live || is38Ext || isLive1 || is31,
+    thinkingMinimalAllowed: is4Live || isLive1 || is31,
+    supportsOffThinking: is4Live || is38Live,
+    requiresThinkingLevel: is38Ext,
+    defaultThinkingLevel: is38Ext ? 'low' : 'minimal',
+    thinkingLevels: is38Ext
+      ? ['low', 'medium', 'high']
+      : isLiveInteractions
+        ? ['minimal', 'low', 'medium', 'high']
+        : is4Live
+          ? ['off', 'minimal', 'low', 'medium', 'high']
+          : ['minimal', 'low', 'medium', 'high'],
+    supportsFunctionScheduling: is4Live || is38Live || is25,
     supportsAffectiveDialog: is25,
-    supportsProactiveAudio: is4Live || is31 || is25,
-    supportsProactiveVideo: is4Live || is31,
+    supportsProactiveAudio: is4Live || isLiveInteractions || is38Live || is38Ext || is31 || is25,
+    supportsProactiveVideo: is4Live || isLiveInteractions || is38Ext || is31,
     proactiveAudioAlwaysOn: is4Live,
-    supportsFullSessionClientContent: is4Live || is31,
-    tracksInteractionStatus: is4Live,
+    supportsFullSessionClientContent: is4Live || isLive1 || is38Live || is38Ext || is31,
+    tracksInteractionStatus: is4Live || isLiveInteractions || is38Ext,
   };
 }
 
@@ -154,7 +214,14 @@ function liveModelCapabilities(model) {
  */
 function getLiveFallbackChain(requestedModel = DEFAULT_LIVE_MODEL) {
   const requested = normalizeLiveModelId(requestedModel);
-  const baseOrder = [requested, DEFAULT_BACKUP_LIVE_MODEL];
+  const baseOrder = [
+    requested,
+    DEFAULT_LIVE_MODEL,
+    DEFAULT_BACKUP_LIVE_MODEL,
+    'gemini-3.8-live-extended-thinking',
+    'gemini-3.8-live',
+    'gemini-3.1-flash-live-preview',
+  ];
   return [...new Set(baseOrder.filter(Boolean))];
 }
 
@@ -162,7 +229,7 @@ const resolvedKeyCache = new Map();
 const cachedGenAIClients = new Map();
 
 /**
- * Load GEMINI_API_KEY from environment or standard local Omarchy/Apsara files (cached per process).
+ * Load GEMINI_API_KEY from environment or standard local Omarchy/Apsara files.
  */
 function resolveGeminiApiKey(envVarName = 'GEMINI_API_KEY') {
   const direct = process.env[envVarName] || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
@@ -202,7 +269,7 @@ function resolveGeminiApiKey(envVarName = 'GEMINI_API_KEY') {
 }
 
 /**
- * Reuse a cached GoogleGenAI client instance per (apiKey, apiVersion) pair so sockets and SDK metadata aren't rebuilt on every call.
+ * Reuse a cached GoogleGenAI client instance per (apiKey, apiVersion) pair.
  */
 function getCachedGenAIClient(GoogleGenAI, { apiKey, apiVersion } = {}) {
   const key = apiKey || resolveGeminiApiKey();
@@ -228,10 +295,14 @@ module.exports = {
   LIVE_MODELS,
   DEFAULT_LIVE_MODEL,
   DEFAULT_BACKUP_LIVE_MODEL,
-  GEMINI4_MODELS,
-  DEFAULT_GEMINI4_MODEL,
+  CU_MODELS,
+  DEFAULT_CU_MODEL,
+  ESCALATION_CU_MODELS,
+  getCuEscalationChain,
+  GEMINI4_MODELS: CU_MODELS,
+  DEFAULT_GEMINI4_MODEL: DEFAULT_CU_MODEL,
   normalizeLiveModelId,
-  normalizeAgentThinkingLevel,
+  normalizeCuModelId,
   detectLiveModelFamily,
   liveModelCapabilities,
   getLiveFallbackChain,

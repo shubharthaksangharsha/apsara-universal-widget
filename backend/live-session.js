@@ -50,12 +50,53 @@ const SCHEDULING_MAP = {
 };
 
 const DEFAULT_SYSTEM_INSTRUCTION = [
-  'You are Apsara, a witty, sharp, real-time desktop AI assistant.',
-  'Keep spoken replies natural, concise, and direct — usually 1 to 3 sentences unless the user asks for depth.',
-  'Always reply in the same language the user speaks to you unless requested otherwise.',
-  'When the user delegates heavy coding, deep architecture analysis, or deep web research, launch a Gemini 4 background agent (`delegate_gemini4_agent` or `run_deep_research`) so conversation continues smoothly.',
-  'When running on Omarchy Linux / Hyprland, use native Omarchy/Hyprland tools (`omarchy_system_info`, `hyprland_control`, `omarchy_control`, `omarchy_plugin_bridge`) and change_theme("omarchy") when helpful.',
+  'You are Apsara, a crisp real-time desktop voice automation controller.',
+  'Whenever the user asks to open an app, browse, click, type, edit, or perform any desktop task, immediately call run_computer_task with a clear explicit goal.',
+  'Because run_computer_task executes asynchronously in the background, briefly acknowledge starting it and stay ready for conversation or cancellation.',
+  'If the user asks what is currently on screen without acting, call inspect_screen and describe concisely.',
+  'Keep spoken replies natural, direct, and concise (1-2 sentences).',
 ].join('\n\n');
+
+const SILENT_PCM_100MS_B64 = Buffer.alloc(3200).toString('base64');
+
+function normalizeJsonSchemaTypes(schema) {
+  if (!schema || typeof schema !== 'object') return schema;
+  if (Array.isArray(schema)) return schema.map(normalizeJsonSchemaTypes);
+  const out = {};
+  for (const [k, v] of Object.entries(schema)) {
+    if (k === 'type' && typeof v === 'string') {
+      out[k] = v.toLowerCase();
+    } else if (v && typeof v === 'object') {
+      out[k] = normalizeJsonSchemaTypes(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function prepareInteractionTools(rawTools = [], caps, { allowSearchGrounding = true } = {}) {
+  const out = [];
+  for (const t of rawTools || []) {
+    if (!t) continue;
+    if (t.googleSearch && allowSearchGrounding) {
+      out.push({ type: 'google_search' });
+    }
+    if (Array.isArray(t.functionDeclarations)) {
+      for (const fn of t.functionDeclarations) {
+        out.push({
+          type: 'function',
+          name: fn.name,
+          description: fn.description || '',
+          parameters: normalizeJsonSchemaTypes(
+            fn.parameters || { type: 'object', properties: {} }
+          ),
+        });
+      }
+    }
+  }
+  return out;
+}
 
 /**
  * Normalize function tool declarations to match the target Live model family's constraints.
@@ -82,7 +123,7 @@ function prepareToolsForModel(rawTools = [], caps, { asyncOnly = false } = {}) {
         return cloned;
       }
 
-      // Gemini 4 Live (low-latency / off mode): preserve BLOCKING or NON_BLOCKING cleanly
+      // Gemini 4 Live / 3.8 Live: preserve BLOCKING or NON_BLOCKING cleanly
       if (cloned.behavior === 'NON_BLOCKING') {
         cloned.behavior = Behavior.NON_BLOCKING;
       } else if (cloned.behavior === 'BLOCKING') {
@@ -129,6 +170,29 @@ async function createEphemeralToken({
   const newSessionExpireTime = new Date(now + newSessionWindowSeconds * 1000).toISOString();
   const effectiveModel = normalizeLiveModelId(model);
   const effectiveCaps = liveModelCapabilities(effectiveModel);
+
+  if (effectiveCaps.transport === 'interactions') {
+    const interaction = await ai.interactions.create({
+      model: effectiveModel,
+      store: false,
+      system_instruction: systemInstruction,
+      tools: prepareInteractionTools(tools, effectiveCaps),
+      generation_config: {
+        speech_config: [{ voice: voice || 'Aoede', language: 'en-US' }],
+      },
+    });
+    const tokenResp = await ai.interactions.authTokens.create(interaction.id, {
+      api_version: 'v1beta',
+    });
+    return {
+      token: tokenResp.auth_token,
+      interactionId: interaction.id,
+      model: effectiveModel,
+      requestedModel: model,
+      expireTime,
+      newSessionExpireTime,
+    };
+  }
 
   const token = await ai.authTokens.create({
     config: {
@@ -181,7 +245,7 @@ class LiveSessionManager {
       model: initialConfig.model || DEFAULT_LIVE_MODEL,
       voice: initialConfig.voice || 'Aoede',
       modality: initialConfig.modality || 'AUDIO',
-      thinkingLevel: initialConfig.thinkingLevel || 'medium',
+      thinkingLevel: initialConfig.thinkingLevel || 'minimal',
       agentThinkingLevel: initialConfig.agentThinkingLevel || 'high',
       includeThoughts: initialConfig.includeThoughts !== false,
       vadMode: initialConfig.vadMode || 'auto', // 'auto' | 'manual'
@@ -197,6 +261,8 @@ class LiveSessionManager {
     };
 
     this.session = null;
+    this.transportMode = 'bidi';
+    this.activeInteractionId = null;
     this.activeModel = null;
     this.requestedModel = this.config.model;
     this.activeCaps = liveModelCapabilities(this.config.model);
@@ -208,6 +274,9 @@ class LiveSessionManager {
     this.declBehaviorMap = new Map(); // fnName -> 'BLOCKING' | 'NON_BLOCKING'
     this.sessionAllowsScheduling = false;
     this.goAwayTimer = null;
+    this.keepaliveTimer = null;
+    this._lastAudioSentAt = 0;
+    this.interactionTranscripts = new Map();
     this.inputTranscriptBuf = '';
     this.outputTranscriptBuf = '';
     this.thoughtBuf = '';
@@ -259,11 +328,16 @@ class LiveSessionManager {
 
   _buildConnectConfig(modelId, caps, { allowSearchGrounding = true, allowProactivity = true } = {}) {
     const allowedThinkingLevels = caps.thinkingLevels || ['minimal', 'low', 'medium', 'high'];
-    let level = String(this.config.thinkingLevel || 'medium').toLowerCase();
+    let level = String(this.config.thinkingLevel || caps.defaultThinkingLevel || 'minimal').toLowerCase();
     if (level === 'xhigh') level = 'high';
-    if (!caps.supportsOffThinking && level === 'off') level = 'minimal';
+    if (!caps.supportsOffThinking && level === 'off') {
+      level = caps.defaultThinkingLevel || 'minimal';
+    }
+    if (caps.requiresThinkingLevel && (level === 'off' || level === 'minimal')) {
+      level = 'low';
+    }
     if (!caps.thinkingMinimalAllowed && level === 'minimal') level = 'low';
-    if (!allowedThinkingLevels.includes(level)) level = 'medium';
+    if (!allowedThinkingLevels.includes(level)) level = caps.defaultThinkingLevel || 'low';
 
     const requiresAsyncOnly = Boolean(
       caps.asyncOnly || (caps.is4Live && ['low', 'medium', 'high'].includes(level))
@@ -376,6 +450,267 @@ class LiveSessionManager {
     return cfg;
   }
 
+  _startKeepaliveTimer() {
+    this._stopKeepaliveTimer();
+    this._lastAudioSentAt = Date.now();
+    this.keepaliveTimer = setInterval(() => {
+      if (
+        !this.session ||
+        this.transportMode !== 'interactions' ||
+        this.closingIntentionally ||
+        Date.now() - this._lastAudioSentAt < 180
+      ) {
+        return;
+      }
+      this._lastAudioSentAt = Date.now();
+      this.session
+        .send({ event_type: 'input.audio.append', data: SILENT_PCM_100MS_B64 })
+        .catch(() => {});
+    }, 180);
+  }
+
+  _stopKeepaliveTimer() {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+  }
+
+  async _closeActiveSession() {
+    this._stopKeepaliveTimer();
+    const s = this.session;
+    const mode = this.transportMode;
+    this.session = null;
+    this.setupCompleted = false;
+    this.activeInteractionId = null;
+    this.interactionTranscripts.clear();
+    if (!s) return;
+    try {
+      if (mode === 'interactions' && typeof s.complete === 'function') {
+        await s.complete().catch(() => s.detach?.().catch(() => {}));
+      } else {
+        s.close?.();
+      }
+    } catch {
+      // Ignore close cleanup errors
+    }
+  }
+
+  async _attemptConnectInteractions(
+    ai,
+    modelId,
+    caps,
+    { allowSearchGrounding = true, allowProactivity = true } = {}
+  ) {
+    const allowedThinkingLevels = caps.thinkingLevels || ['minimal', 'low', 'medium', 'high'];
+    let level = String(this.config.thinkingLevel || caps.defaultThinkingLevel || 'minimal').toLowerCase();
+    if (level === 'xhigh' || level === 'off') level = caps.defaultThinkingLevel || 'minimal';
+    if (!allowedThinkingLevels.includes(level)) level = caps.defaultThinkingLevel || 'minimal';
+
+    const rawTools = typeof this.getTools === 'function' ? this.getTools() : [];
+    const interTools = prepareInteractionTools(rawTools, caps, { allowSearchGrounding });
+    this.declBehaviorMap.clear();
+    for (const t of rawTools) {
+      if (Array.isArray(t?.functionDeclarations)) {
+        for (const fn of t.functionDeclarations) {
+          this.declBehaviorMap.set(fn.name, Behavior.NON_BLOCKING);
+        }
+      }
+    }
+    this.sessionAllowsScheduling = false;
+
+    const proactiveVideoActive = Boolean(
+      allowProactivity && this.config.proactiveVideo && caps.supportsProactiveVideo
+    );
+    const proactiveAudioActive = Boolean(
+      allowProactivity && (this.config.proactiveAudio || proactiveVideoActive)
+    );
+
+    const baseInstruction = String(this.systemInstruction || '').trim();
+    const systemInstruction = proactiveVideoActive
+      ? `${baseInstruction}\n\n[Proactive Screen Guidance]\nYou see the user's live desktop/camera frames. Stay concise and only speak unprompted if something urgent or noteworthy changes on screen.`
+      : baseInstruction;
+
+    const genConfig = {
+      speech_config: [{ voice: this.config.voice || 'Aoede', language: 'en-US' }],
+    };
+    if (!caps.isDuplex) {
+      genConfig.thinking_level = level;
+      genConfig.audio_config = {
+        vad_mode: this.config.vadMode === 'manual' ? 'manual' : 'auto',
+      };
+    }
+    if (proactiveAudioActive || proactiveVideoActive) {
+      genConfig.proactivity_config = {
+        ...(proactiveAudioActive ? { proactive_audio: true } : {}),
+        ...(proactiveVideoActive ? { proactive_video: true } : {}),
+      };
+    }
+
+    const interaction = await ai.interactions.create(
+      {
+        model: modelId,
+        store: false,
+        system_instruction: systemInstruction,
+        ...(interTools.length > 0 ? { tools: interTools } : {}),
+        generation_config: genConfig,
+      },
+      { timeout_ms: 15000 }
+    );
+
+    const conn = await ai.interactions.connect(
+      interaction.id,
+      { api_version: 'v1beta' },
+      { timeout_ms: 15000 }
+    );
+
+    this.transportMode = 'interactions';
+    this.session = conn;
+    this.activeInteractionId = interaction.id;
+    this.activeModel = modelId;
+    this.activeCaps = caps;
+    this.setupCompleted = true;
+    this.interactionTranscripts.clear();
+
+    if (caps.needsContinuousAudioKeepalive) {
+      this._startKeepaliveTimer();
+      conn.send({ event_type: 'input.audio.append', data: SILENT_PCM_100MS_B64 }).catch(() => {});
+    }
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          this.emit({ type: 'ready' });
+          resolve();
+        }
+      }, 2500);
+
+      (async () => {
+        try {
+          for await (const ev of conn.receive()) {
+            if (!settled && (ev.event_type === 'interaction.connected' || ev.event_type === 'interaction.status_update')) {
+              settled = true;
+              clearTimeout(timer);
+              this.emit({ type: 'ready' });
+              resolve();
+            } else if (!settled && ev.event_type === 'error') {
+              settled = true;
+              clearTimeout(timer);
+              reject(new Error(ev.error?.message || 'Live Interactions setup error'));
+              return;
+            }
+            this._handleInteractionEvent(ev);
+          }
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(`Closed before connected on ${modelId}`));
+            return;
+          }
+          this._handleSocketClosed(1000, 'stream_ended');
+        } catch (err) {
+          const msg = err?.message || String(err || 'Live Interactions closed');
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(msg));
+            return;
+          }
+          if (!this.closingIntentionally) {
+            this._handleSocketClosed(1006, msg);
+          }
+        }
+      })();
+    });
+  }
+
+  _handleInteractionEvent(ev) {
+    if (!ev || !ev.event_type) return;
+    switch (ev.event_type) {
+      case 'interaction.connected':
+        break;
+      case 'output.audio.append':
+        if (ev.data && Date.now() >= this._suppressOldAudioUntil) {
+          this.emit({ type: 'audio', data: ev.data, mimeType: 'audio/pcm;rate=24000' });
+        }
+        break;
+      case 'output.transcript.start': {
+        const tid = ev.transcript_id || 'default';
+        const role = ev.source === 'user' ? 'user' : 'assistant';
+        this.interactionTranscripts.set(tid, { role, text: '' });
+        if (role === 'user') this._suppressOldAudioUntil = 0;
+        break;
+      }
+      case 'output.transcript.delta': {
+        const tid = ev.transcript_id || 'default';
+        const entry = this.interactionTranscripts.get(tid) || { role: 'assistant', text: '' };
+        const chunk = ev.text === undefined ? '' : String(ev.text);
+        if (chunk === '') {
+          entry.text = '';
+        } else {
+          entry.text += chunk;
+        }
+        if (entry.text.length > 8192) entry.text = entry.text.slice(-4096);
+        this.interactionTranscripts.set(tid, entry);
+        const clean = entry.text.replace(/\s+/g, ' ').trim();
+        if (clean) {
+          this.emit({ type: 'transcript', role: entry.role, text: clean, delta: chunk });
+        }
+        break;
+      }
+      case 'output.transcript.stop': {
+        const tid = ev.transcript_id || 'default';
+        const entry = this.interactionTranscripts.get(tid);
+        if (entry) {
+          const clean = entry.text.replace(/\s+/g, ' ').trim();
+          if (entry.role === 'assistant' && clean) {
+            this.outputTranscriptBuf = clean;
+          }
+          this.interactionTranscripts.delete(tid);
+        }
+        break;
+      }
+      case 'output.interrupted':
+        this._suppressOldAudioUntil = 0;
+        this.outputTranscriptBuf = '';
+        this.emit({ type: 'interrupted', source: 'server' });
+        break;
+      case 'function_call':
+        this._handleFunctionCalls([
+          {
+            id: ev.call_id || `fc_${Date.now()}`,
+            name: ev.name,
+            args: ev.arguments || {},
+          },
+        ]);
+        break;
+      case 'interaction.status_update': {
+        const st = String(ev.status || '').toUpperCase();
+        this.emit({ type: 'interaction_status', status: st });
+        if (ev.status === 'idle') {
+          this._suppressOldAudioUntil = 0;
+          const finalText = this.outputTranscriptBuf;
+          this.outputTranscriptBuf = '';
+          this.emit({ type: 'turn_complete', finalText });
+        }
+        break;
+      }
+      case 'interaction.requires_reconnection':
+        if (!this.closingIntentionally) {
+          this.emit({ type: 'status', status: 'reconnecting', message: 'Reconnecting Live session...' });
+          this.connect({}).catch((err) => this.emit({ type: 'error', message: err.message }));
+        }
+        break;
+      case 'error':
+        this.emit({ type: 'error', message: ev.error?.message || 'Gemini Live error' });
+        break;
+      default:
+        break;
+    }
+  }
+
   /**
    * Attempt to open a single Live API session for `modelId`. Resolves once `setupComplete`
    * fires, or rejects on pre-setup failure so failover chain can try the next model.
@@ -387,6 +722,13 @@ class LiveSessionManager {
     { allowSearchGrounding = true, allowProactivity = true } = {}
   ) {
     const caps = liveModelCapabilities(modelId);
+    if (caps.transport === 'interactions') {
+      return this._attemptConnectInteractions(ai, modelId, caps, {
+        allowSearchGrounding,
+        allowProactivity,
+      });
+    }
+    this.transportMode = 'bidi';
     if (resumeHandleOverride) {
       this.resumptionHandle = resumeHandleOverride;
     }
@@ -529,11 +871,7 @@ class LiveSessionManager {
             /proactiv|invalid argument|unsupported|turn_coverage/i.test(msg);
 
           if (shouldRetryWithoutSearch || shouldRetryWithoutProactivity) {
-            try {
-              this.session?.close?.();
-            } catch {}
-            this.session = null;
-            this.setupCompleted = false;
+            await this._closeActiveSession();
             try {
               await this._attemptConnectSingle(ai, candidateModel, null, {
                 allowSearchGrounding: !shouldRetryWithoutSearch,
@@ -556,13 +894,7 @@ class LiveSessionManager {
           } else {
             lastError = err;
           }
-          try {
-            this.session?.close?.();
-          } catch {
-            // ignore close cleanup
-          }
-          this.session = null;
-          this.setupCompleted = false;
+          await this._closeActiveSession();
           console.warn(`[Live] ${candidateModel} unavailable (${lastError.message}); trying next fallback.`);
         }
       }
@@ -575,16 +907,15 @@ class LiveSessionManager {
 
   async reconnectWithResumption() {
     if (this.closingIntentionally || this.connecting) return;
+    if (this.transportMode === 'interactions' || this.activeCaps?.transport === 'interactions') {
+      await this._closeActiveSession();
+      await this.connect({});
+      return;
+    }
     const savedHandle = this.resumptionHandle;
     const targetModel = this.activeModel || this.config.model;
 
-    try {
-      this.session?.close?.();
-    } catch {
-      // ignore
-    }
-    this.session = null;
-    this.setupCompleted = false;
+    await this._closeActiveSession();
 
     const apiKey = resolveGeminiApiKey();
     if (!apiKey) return;
@@ -830,9 +1161,19 @@ class LiveSessionManager {
     }
 
     try {
-      this.session.sendToolResponse({
-        functionResponses: [fnResponse],
-      });
+      if (this.transportMode === 'interactions') {
+        await this.session.send({
+          event_type: 'function_result',
+          call_id: call.id,
+          name: fnName,
+          result: responsePayload,
+          ...(responsePayload.error ? { is_error: true } : {}),
+        });
+      } else {
+        this.session.sendToolResponse({
+          functionResponses: [fnResponse],
+        });
+      }
     } catch (sendErr) {
       this.emit({
         type: 'error',
@@ -850,40 +1191,71 @@ class LiveSessionManager {
 
   sendAudio(base64Pcm) {
     if (!this.session) return false;
+    if (this.transportMode === 'interactions') {
+      this._lastAudioSentAt = Date.now();
+      this.session.send({ event_type: 'input.audio.append', data: base64Pcm }).catch(() => {});
+      return true;
+    }
     this.session.sendRealtimeInput({
       audio: { data: base64Pcm, mimeType: 'audio/pcm;rate=16000' },
     });
     return true;
   }
 
-  sendVideoFrame(base64Jpeg) {
+  sendVideoFrame(base64Jpeg, mimeType = 'image/jpeg') {
     if (!this.session) return false;
+    if (this.transportMode === 'interactions') {
+      this.session
+        .send({
+          event_type: 'input.video.append',
+          data: base64Jpeg,
+          mime_type: mimeType,
+          stream_id: 'screen',
+        })
+        .catch(() => {});
+      return true;
+    }
     this.session.sendRealtimeInput({
-      video: { data: base64Jpeg, mimeType: 'image/jpeg' },
+      video: { data: base64Jpeg, mimeType },
     });
     return true;
   }
 
   sendRealtimeText(text) {
     if (!this.session || !text) return false;
+    if (this.transportMode === 'interactions') {
+      return this.sendClientContent(text, { turnComplete: true, role: 'user' });
+    }
     this.session.sendRealtimeInput({ text: String(text) });
     return true;
   }
 
   sendAudioStreamEnd() {
     if (!this.session) return false;
+    if (this.transportMode === 'interactions') {
+      this.session.send({ event_type: 'input.audio.stop' }).catch(() => {});
+      return true;
+    }
     this.session.sendRealtimeInput({ audioStreamEnd: true });
     return true;
   }
 
   sendActivityStart() {
     if (!this.session) return false;
+    if (this.transportMode === 'interactions') {
+      this.session.send({ event_type: 'input.audio.activity_start' }).catch(() => {});
+      return true;
+    }
     this.session.sendRealtimeInput({ activityStart: {} });
     return true;
   }
 
   sendActivityEnd() {
     if (!this.session) return false;
+    if (this.transportMode === 'interactions') {
+      this.session.send({ event_type: 'input.audio.activity_end' }).catch(() => {});
+      return true;
+    }
     this.session.sendRealtimeInput({ activityEnd: {} });
     return true;
   }
@@ -897,7 +1269,11 @@ class LiveSessionManager {
     this.outputTranscriptBuf = '';
     if (this.session && this.config.vadMode === 'manual') {
       try {
-        this.session.sendRealtimeInput({ activityStart: {} });
+        if (this.transportMode === 'interactions') {
+          this.session.send({ event_type: 'input.audio.activity_start' }).catch(() => {});
+        } else {
+          this.session.sendRealtimeInput({ activityStart: {} });
+        }
       } catch {
         // ignore if socket closing
       }
@@ -908,6 +1284,19 @@ class LiveSessionManager {
 
   sendClientContent(text, { turnComplete = true, role = 'user' } = {}) {
     if (!this.session || !text) return false;
+    if (this.transportMode === 'interactions') {
+      if (this.activeCaps && !this.activeCaps.supportsDiscreteInput) {
+        return false;
+      }
+      this.session
+        .send({
+          event_type: 'input',
+          content: [{ type: 'text', text: String(text) }],
+          mode: turnComplete ? 'immediate' : 'silent',
+        })
+        .catch(() => {});
+      return true;
+    }
     this.session.sendClientContent({
       turns: [{ role, parts: [{ text: String(text) }] }],
       turnComplete: Boolean(turnComplete),
@@ -940,14 +1329,25 @@ class LiveSessionManager {
   disconnect() {
     this.closingIntentionally = true;
     this._clearGoAwayTimer();
-    try {
-      this.session?.close?.();
-    } catch {
-      // ignore
-    }
+    this._stopKeepaliveTimer();
+    const s = this.session;
+    const mode = this.transportMode;
     this.session = null;
     this.setupCompleted = false;
     this.activeModel = null;
+    this.activeInteractionId = null;
+    this.interactionTranscripts.clear();
+    if (s) {
+      try {
+        if (mode === 'interactions' && typeof s.complete === 'function') {
+          s.complete().catch(() => s.detach?.().catch(() => {}));
+        } else {
+          s.close?.();
+        }
+      } catch {
+        // ignore
+      }
+    }
     this.inputTranscriptBuf = '';
     this.outputTranscriptBuf = '';
     this.thoughtBuf = '';
@@ -960,5 +1360,6 @@ module.exports = {
   LiveSessionManager,
   createEphemeralToken,
   prepareToolsForModel,
+  prepareInteractionTools,
   DEFAULT_SYSTEM_INSTRUCTION,
 };

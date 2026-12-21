@@ -32,20 +32,19 @@ Item {
   property bool voiceListening: false
   property bool voiceSpeaking: false
   property bool micMuted: false
-  property bool screenSharing: false
   property bool thinkingActive: false
   property real audioLevel: 0.0
   property string statusText: "Talk to Apsara"
 
-  property string activeModel: "gemini-4-live"
-  property string configuredModel: "gemini-4-live"
+  property string activeModel: "gemini-live-1"
+  property string configuredModel: "gemini-live-1"
   property string configuredVoice: "Aoede"
+  property string cuModel: "gemini-3.5-flash-lite"
   property string vadMode: "auto"
-  property string thinkingLevel: "medium"
-  property string agentThinkingLevel: "high"
+  property string thinkingLevel: "minimal"
   property bool includeThoughts: true
   property bool proactiveAudio: true
-  property bool proactiveVideo: true
+
   property bool wakewordEnabled: true
   property bool wakewordGreeting: true
   property string wakewordSound: "play.wav"
@@ -56,20 +55,46 @@ Item {
   ]
 
   property var liveModels: [
+    { id: "gemini-live-1", label: "Gemini Live 1" },
+    { id: "gemini-live-duplex-1", label: "Gemini Live Duplex 1" },
     { id: "gemini-4-live", label: "Gemini 4 Live" },
-    { id: "gemini-3.1-flash-live-preview", label: "Gemini 3.1 Live" }
+    { id: "gemini-3.8-live-extended-thinking", label: "3.8 Live Thinking" },
+    { id: "gemini-3.8-live", label: "3.8 Live" },
+    { id: "gemini-3.1-flash-live-preview", label: "3.1 Live" }
+  ]
+  property var cuModels: [
+    { id: "gemini-3.5-flash-lite", label: "3.5 Flash Lite" },
+    { id: "gemini-4-helium", label: "4 Helium" },
+    { id: "gemini-4-hydrogen", label: "4 Hydrogen" },
+    { id: "gemini-4-neon", label: "4 Neon" },
+    { id: "gemini-4-carbon", label: "4 Carbon" },
+    { id: "gemini-3.8-flash", label: "3.8 Flash" },
+    { id: "gemini-4-argon", label: "4 Argon" }
   ]
   property var availableVoices: ["Aoede", "Kore", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Zephyr"]
-  property var agentsList: []
-  property var toolsList: []
 
-  // UI drawer toggles
+  // Computer Use Automation State (Stateful Graph Engine + Jev 2)
+  property string cuTaskId: ""
+  property string cuThreadId: ""
+  property string cuGoal: ""
+  property string cuStatus: "idle" // idle | running | awaiting_approval | take_control | done | error | stopped | blocked | limit
+  property string cuNode: "idle" // perceive | reason | safety_gate | take_control | act | done
+  property int cuJevCount: 0
+  property string cuTakeControlReason: ""
+  property string cuMonitor: ""
+  property string cuThought: ""
+  property string cuSummary: ""
+  property string cuPreviewDataUri: ""
+  property var pendingGate: null // null or { gateId, action, intent, explanation }
+
+  // UI toggles
   property bool showTextBar: false
   property bool showDrawer: false
-  property string drawerTab: "live" // "live" | "agents" | "tools"
+  property bool showAutomationCard: false
+  property bool showPreviewThumb: true
   property bool pttPressed: false
 
-  // OpenGrokBot-style streaming transcript state
+  // Streaming voice transcript state
   property string activityBadge: ""
   property string activityText: ""
   property bool showTranscriptCard: false
@@ -79,24 +104,13 @@ Item {
   property bool streamActive: false
   property string openTurnRole: ""
   property bool _programmaticScroll: false
-  property var _agentThoughtLen: ({})
-  property var _agentTerminalShown: ({})
-  property string selectedAgentModel: "gemini-4-hydrogen"
   property var _pendingCtl: []
   property bool _ctlReady: false
 
   signal transcriptUpdated()
 
-  readonly property int runningAgentCount: {
-    var c = 0
-    for (var i = 0; i < agentsList.length; i++) {
-      var st = agentsList[i].status
-      if (st === "in_progress" || st === "queued") c++
-    }
-    return c
-  }
-
-  readonly property bool daemonNeeded: root.opened || root.voiceConnected || root.voiceConnecting || root.runningAgentCount > 0 || root.thinkingActive
+  readonly property bool automationRunning: root.cuStatus === "running" || root.cuStatus === "awaiting_approval" || root.cuStatus === "take_control"
+  readonly property bool daemonNeeded: root.opened || root.voiceConnected || root.voiceConnecting || root.automationRunning || root.thinkingActive
 
   onDaemonNeededChanged: {
     if (daemonNeeded) {
@@ -118,20 +132,6 @@ Item {
     }
   }
 
-  function pruneAgentCaches(list) {
-    if (!Array.isArray(list)) return
-    var keep = {}
-    for (var i = 0; i < list.length; i++) {
-      if (list[i] && list[i].id) keep[list[i].id] = true
-    }
-    for (var tk in root._agentThoughtLen) {
-      if (!keep[tk]) delete root._agentThoughtLen[tk]
-    }
-    for (var dk in root._agentTerminalShown) {
-      if (!keep[dk]) delete root._agentTerminalShown[dk]
-    }
-  }
-
   function open(payloadJson) {
     panelUnloadTimer.stop()
     root.opened = true
@@ -146,8 +146,7 @@ Item {
     if (payloadJson && String(payloadJson).trim() !== "") {
       try {
         var payload = JSON.parse(payloadJson)
-        if (payload.tab) {
-          root.drawerTab = payload.tab
+        if (payload.tab === "settings" || payload.tab === "live") {
           root.showDrawer = true
         }
         if (payload.voice) {
@@ -155,8 +154,8 @@ Item {
         } else if (payload.stopVoice) {
           sendCtl({ cmd: "stop_voice" })
         }
-        if (payload.text) {
-          sendCtl({ cmd: "send_text", text: payload.text })
+        if (payload.goal || payload.text) {
+          sendCtl({ cmd: "run_automation", goal: String(payload.goal || payload.text), model: root.cuModel })
         }
       } catch (e) {
         // Ignore non-JSON payload
@@ -209,6 +208,147 @@ Item {
     }
   }
 
+  function upsertCuStep(stepObj) {
+    if (!stepObj) return
+    var seq = Number(stepObj.seq || (cuStepsModel.count + 1))
+    var row = {
+      seq: seq,
+      action: String(stepObj.action || "step"),
+      stepSource: String(stepObj.source || "vision"),
+      intent: String(stepObj.intent || stepObj.action || ""),
+      argsSummary: String(stepObj.argsSummary || ""),
+      stepStatus: String(stepObj.status || "running"),
+      errorText: String(stepObj.error || "")
+    }
+    for (var i = 0; i < cuStepsModel.count; i++) {
+      if (cuStepsModel.get(i).seq === seq) {
+        cuStepsModel.set(i, row)
+        return
+      }
+    }
+    cuStepsModel.append(row)
+    if (cuStepsModel.count > 40) {
+      cuStepsModel.remove(0)
+    }
+  }
+
+  function applyAutomationSnapshot(auto) {
+    if (!auto || typeof auto !== "object") return
+    root.cuTaskId = String(auto.taskId || "")
+    root.cuThreadId = String(auto.threadId || auto.taskId || "")
+    root.cuGoal = String(auto.goal || "")
+    root.cuStatus = String(auto.status || "idle")
+    root.cuNode = String(auto.currentNode || root.cuStatus || "idle")
+    root.cuJevCount = Number(auto.jevCount || 0)
+    root.cuTakeControlReason = String(auto.takeControlReason || "")
+    root.cuModel = String(auto.cuModel || root.cuModel)
+    root.cuMonitor = String(auto.monitor || "")
+    root.cuThought = String(auto.thought || "")
+    root.cuSummary = String(auto.summary || auto.error || "")
+    root.pendingGate = auto.pendingGate || null
+    if (auto.previewBase64) {
+      root.cuPreviewDataUri = "data:image/jpeg;base64," + auto.previewBase64
+    }
+    if (Array.isArray(auto.steps)) {
+      cuStepsModel.clear()
+      for (var i = 0; i < auto.steps.length; i++) {
+        upsertCuStep(auto.steps[i])
+      }
+    }
+    if (root.cuGoal !== "" && (root.cuStatus === "running" || root.cuStatus === "awaiting_approval" || root.cuStatus === "take_control")) {
+      root.showAutomationCard = true
+    }
+  }
+
+  function handleCuEvent(payload) {
+    if (!payload || typeof payload !== "object") return
+    var t = payload.type
+    if (t === "automation_state") {
+      applyAutomationSnapshot(payload.automation)
+      return
+    }
+    if (t === "cu_started") {
+      root.cuTaskId = String(payload.taskId || "")
+      root.cuThreadId = String(payload.threadId || payload.taskId || "")
+      root.cuGoal = String(payload.goal || "")
+      root.cuStatus = "running"
+      root.cuNode = String(payload.currentNode || "perceive")
+      root.cuJevCount = Number(payload.jevCount || 0)
+      root.cuTakeControlReason = ""
+      root.cuMonitor = String(payload.monitor || "")
+      root.cuThought = ""
+      root.cuSummary = ""
+      root.pendingGate = null
+      cuStepsModel.clear()
+      if (payload.cuModel) root.cuModel = String(payload.cuModel)
+      if (payload.preview) root.cuPreviewDataUri = "data:image/jpeg;base64," + payload.preview
+      root.showAutomationCard = true
+    } else if (t === "cu_cu_model" && payload.cuModel) {
+      root.cuModel = String(payload.cuModel)
+    } else if (t === "cu_node") {
+      root.cuNode = String(payload.node || root.cuNode)
+      if (payload.jevCount !== undefined) root.cuJevCount = Number(payload.jevCount)
+    } else if (t === "cu_thought") {
+      root.cuThought = String(payload.text || "")
+    } else if (t === "cu_step") {
+      upsertCuStep(payload)
+      if (payload.status === "running") {
+        root.cuStatus = "running"
+        root.cuNode = "act"
+        root.pendingGate = null
+      }
+      root.showAutomationCard = true
+    } else if (t === "cu_take_control") {
+      var active = Boolean(payload.active)
+      root.cuTakeControlReason = String(payload.reason || "")
+      if (active) {
+        root.cuStatus = "take_control"
+        root.cuNode = "take_control"
+        root.showAutomationCard = true
+      } else {
+        root.cuStatus = "running"
+        root.cuNode = "perceive"
+      }
+    } else if (t === "cu_preview" && payload.preview) {
+      root.cuPreviewDataUri = "data:image/jpeg;base64," + payload.preview
+      if (payload.monitor) root.cuMonitor = String(payload.monitor)
+    } else if (t === "cu_gate") {
+      root.cuStatus = "awaiting_approval"
+      root.cuNode = "safety_gate"
+      root.pendingGate = {
+        gateId: String(payload.gateId || ""),
+        taskId: String(payload.taskId || ""),
+        action: String(payload.action || "confirm"),
+        intent: String(payload.intent || "Confirm action"),
+        explanation: String(payload.explanation || "Approve this action?")
+      }
+      root.showAutomationCard = true
+    } else if (t === "cu_done") {
+      root.cuStatus = String(payload.status || "done")
+      root.cuNode = root.cuStatus
+      root.cuTakeControlReason = ""
+      root.cuSummary = String(payload.summary || payload.error || root.cuStatus)
+      root.pendingGate = null
+      if (payload.cuModel) root.cuModel = String(payload.cuModel)
+      if (payload.preview) root.cuPreviewDataUri = "data:image/jpeg;base64," + payload.preview
+    }
+  }
+
+  function clearAutomationView() {
+    if (root.automationRunning) return
+    cuStepsModel.clear()
+    root.cuGoal = ""
+    root.cuThought = ""
+    root.cuSummary = ""
+    root.cuNode = "idle"
+    root.cuJevCount = 0
+    root.cuTakeControlReason = ""
+    root.cuPreviewDataUri = ""
+    root.pendingGate = null
+    root.cuStatus = "idle"
+    root.showAutomationCard = false
+  }
+
   function pushTranscriptEvent(role, badge, text) {
     var clean = String(text || "").trim()
     if (!clean) return
@@ -237,7 +377,7 @@ Item {
         entryText: clean,
         streaming: (role === "assistant" || role === "thought")
       })
-      if (transcriptModel.count > 18) {
+      if (transcriptModel.count > 16) {
         transcriptModel.remove(0)
       }
       root.openTurnRole = streamable ? String(role) : ""
@@ -295,21 +435,19 @@ Item {
         if (msg.live.config) {
           root.configuredModel = msg.live.config.model || root.configuredModel
           root.configuredVoice = msg.live.config.voice || root.configuredVoice
+          root.cuModel = msg.live.config.cuModel || root.cuModel
           root.vadMode = msg.live.config.vadMode || root.vadMode
           root.thinkingLevel = msg.live.config.thinkingLevel || root.thinkingLevel
-          root.agentThinkingLevel = msg.live.config.agentThinkingLevel || root.agentThinkingLevel
           if (msg.live.config.includeThoughts !== undefined) root.includeThoughts = Boolean(msg.live.config.includeThoughts)
           if (msg.live.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.live.config.proactiveAudio)
-          if (msg.live.config.proactiveVideo !== undefined) root.proactiveVideo = Boolean(msg.live.config.proactiveVideo)
         }
         if (msg.live.models) root.liveModels = msg.live.models
+        if (msg.live.cuModels) root.cuModels = msg.live.cuModels
         if (msg.live.voices) root.availableVoices = msg.live.voices
       }
-      if (msg.agents) {
-        root.agentsList = msg.agents
-        root.pruneAgentCaches(msg.agents)
+      if (msg.automation) {
+        root.applyAutomationSnapshot(msg.automation)
       }
-      if (msg.tools) root.toolsList = msg.tools
       if (msg.wakeword) {
         if (msg.wakeword.config) {
           if (msg.wakeword.config.enabled !== undefined) root.wakewordEnabled = Boolean(msg.wakeword.config.enabled)
@@ -343,25 +481,19 @@ Item {
       }
     } else if (ev === "muted_state") {
       root.micMuted = Boolean(msg.muted)
-    } else if (ev === "screen_share_state") {
-      root.screenSharing = Boolean(msg.active)
     } else if (ev === "live_ready") {
       if (msg.model) root.activeModel = msg.model
-      if (msg.config) {
-        if (msg.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.config.proactiveAudio)
-        if (msg.config.proactiveVideo !== undefined) root.proactiveVideo = Boolean(msg.config.proactiveVideo)
-      }
       root.statusText = "Listening..."
     } else if (ev === "live_config" && msg.config) {
       root.configuredModel = msg.config.model || root.configuredModel
       root.configuredVoice = msg.config.voice || root.configuredVoice
+      root.cuModel = msg.config.cuModel || root.cuModel
       root.vadMode = msg.config.vadMode || root.vadMode
       root.thinkingLevel = msg.config.thinkingLevel || root.thinkingLevel
-      root.agentThinkingLevel = msg.config.agentThinkingLevel || root.agentThinkingLevel
       if (msg.config.includeThoughts !== undefined) root.includeThoughts = Boolean(msg.config.includeThoughts)
       if (msg.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.config.proactiveAudio)
-      if (msg.config.proactiveVideo !== undefined) root.proactiveVideo = Boolean(msg.config.proactiveVideo)
       if (msg.config.activeModel) root.activeModel = msg.config.activeModel
+      if (msg.cuModels) root.cuModels = msg.cuModels
     } else if (ev === "interaction_status") {
       root.thinkingActive = (msg.status === "IN_PROGRESS" || msg.status === "THINKING" || msg.status === "PROCESSING")
       if (root.thinkingActive) {
@@ -375,45 +507,8 @@ Item {
     } else if (ev === "activity") {
       if ((msg.role || "") === "thought" && !root.includeThoughts) return
       root.pushTranscriptEvent(msg.role || "assistant", msg.badge || "", msg.text || "")
-    } else if (ev === "agents_snapshot" && msg.agents) {
-      root.agentsList = msg.agents
-      root.pruneAgentCaches(msg.agents)
-      for (var k = 0; k < msg.agents.length; k++) {
-        var ag = msg.agents[k]
-        if (ag && (ag.status === "in_progress" || ag.status === "completed") && root.includeThoughts && ag.thoughtSummary) {
-          var prevL = root._agentThoughtLen[ag.id] || 0
-          if (ag.thoughtSummary.length > prevL) {
-            root._agentThoughtLen[ag.id] = ag.thoughtSummary.length
-            root.pushTranscriptEvent("thought", "THINK", "[" + (ag.modelLabel || ag.model) + "] " + ag.thoughtSummary)
-          }
-        }
-      }
-    } else if (ev === "agent_update" && msg.agent) {
-      var updated = msg.agent
-      var copy = root.agentsList.slice()
-      var foundIdx = -1
-      for (var i = 0; i < copy.length; i++) {
-        if (copy[i].id === updated.id) {
-          foundIdx = i
-          break
-        }
-      }
-      if (foundIdx >= 0) copy[foundIdx] = updated
-      else copy.unshift(updated)
-      root.agentsList = copy.slice(0, 30)
-      if (root.includeThoughts && updated.thoughtSummary) {
-        var prevLen = root._agentThoughtLen[updated.id] || 0
-        if (updated.thoughtSummary.length > prevLen) {
-          root._agentThoughtLen[updated.id] = updated.thoughtSummary.length
-          root.pushTranscriptEvent("thought", "THINK", "[" + (updated.modelLabel || updated.model) + "] " + updated.thoughtSummary)
-        }
-      }
-      if ((updated.status === "completed" || updated.status === "failed") && !root._agentTerminalShown[updated.id]) {
-        root._agentTerminalShown[updated.id] = true
-        root.pushTranscriptEvent("agent", String(updated.status).toUpperCase(), (updated.modelLabel || updated.model) + ": " + String(updated.prompt || ""))
-      }
-    } else if (ev === "tools_updated" && msg.tools) {
-      root.toolsList = msg.tools
+    } else if (ev === "cu_event" && msg.payload) {
+      root.handleCuEvent(msg.payload)
     } else if (ev === "wakeword_config") {
       if (msg.config) {
         if (msg.config.enabled !== undefined) root.wakewordEnabled = Boolean(msg.config.enabled)
@@ -429,6 +524,10 @@ Item {
     } else if (ev === "error") {
       root.pushTranscriptEvent("error", "ERR", String(msg.message || "Error"))
     }
+  }
+
+  ListModel {
+    id: cuStepsModel
   }
 
   ListModel {
@@ -556,7 +655,7 @@ Item {
         anchors.bottom: parent.bottom
         spacing: Commons.Style.space(8)
 
-        // 1. Expandable Upward Drawer (Lazy-loaded only when open)
+        // 1. Minimal Automation & Voice Settings Drawer
         Loader {
           id: drawerLoader
           active: root.showDrawer
@@ -569,631 +668,1037 @@ Item {
           id: drawerComponent
           Rectangle {
             width: Commons.Style.space(410)
-            height: Commons.Style.space(390)
+            height: Commons.Style.space(370)
             implicitWidth: Commons.Style.space(410)
-            implicitHeight: Commons.Style.space(390)
+            implicitHeight: Commons.Style.space(370)
             radius: root.panelRadius
             color: root.surfaceBg
             border.width: 1
             border.color: root.surfaceBorder
 
-        ColumnLayout {
-          anchors.fill: parent
-          anchors.margins: Commons.Style.space(12)
-          spacing: Commons.Style.space(10)
+            ColumnLayout {
+              anchors.fill: parent
+              anchors.margins: Commons.Style.space(12)
+              spacing: Commons.Style.space(8)
 
-          // Drawer Tabs
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: Commons.Style.space(6)
-            Repeater {
-              model: [
-                { key: "live", label: "Gemini Live" },
-                { key: "agents", label: "Gemini 4 Agents (" + root.agentsList.length + ")" },
-                { key: "tools", label: "Tools (" + root.toolsList.length + ")" }
-              ]
-              delegate: Rectangle {
+              RowLayout {
                 Layout.fillWidth: true
+                Text {
+                  text: "Apsara Automation Settings"
+                  textFormat: Text.PlainText
+                  font.family: Commons.Style.font.family
+                  font.pixelSize: Commons.Style.font.body
+                  font.bold: true
+                  color: Commons.Color.accent
+                  Layout.fillWidth: true
+                }
+                Rectangle {
+                  width: 22
+                  height: 22
+                  radius: 11
+                  color: Qt.rgba(1, 1, 1, 0.08)
+                  Text {
+                    anchors.centerIn: parent
+                    text: "✕"
+                    textFormat: Text.PlainText
+                    font.pixelSize: 11
+                    color: root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.showDrawer = false
+                  }
+                }
+              }
+
+              Flickable {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentHeight: settingsCol.implicitHeight
+                clip: true
+
+                Column {
+                  id: settingsCol
+                  width: parent.width
+                  spacing: Commons.Style.space(10)
+
+                  Text {
+                    text: "VOICE LIVE MODEL"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  GridLayout {
+                    width: parent.width
+                    columns: 2
+                    columnSpacing: Commons.Style.space(6)
+                    rowSpacing: Commons.Style.space(6)
+                    Repeater {
+                      model: root.liveModels
+                      delegate: Rectangle {
+                        Layout.fillWidth: true
+                        height: Commons.Style.space(28)
+                        radius: Math.max(4, root.panelRadius - 4)
+                        color: root.configuredModel === modelData.id ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.05)
+                        border.width: 1
+                        border.color: root.configuredModel === modelData.id ? Commons.Color.accent : root.surfaceBorder
+                        Text {
+                          anchors.centerIn: parent
+                          text: modelData.label
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.bodySmall
+                          color: root.surfaceText
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: {
+                            root.configuredModel = modelData.id
+                            root.sendCtl({ cmd: "set_live_config", config: { model: modelData.id } })
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  Text {
+                    text: "LIVE REASONING"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  RowLayout {
+                    width: parent.width
+                    spacing: Commons.Style.space(5)
+                    Repeater {
+                      model: [
+                        { id: "minimal", label: "Minimal" },
+                        { id: "low", label: "Low" },
+                        { id: "medium", label: "Medium" },
+                        { id: "high", label: "High" }
+                      ]
+                      delegate: Rectangle {
+                        Layout.fillWidth: true
+                        height: Commons.Style.space(24)
+                        radius: 12
+                        color: root.thinkingLevel === modelData.id ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                        Text {
+                          anchors.centerIn: parent
+                          text: modelData.label
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.bodySmall
+                          color: root.thinkingLevel === modelData.id ? Commons.Color.background : root.surfaceText
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: {
+                            root.thinkingLevel = modelData.id
+                            root.sendCtl({ cmd: "set_live_config", config: { thinkingLevel: modelData.id } })
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  Text {
+                    text: "WORKING MODEL (HYBRID DEFAULT: 3.5 LITE)"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  Flow {
+                    width: parent.width
+                    spacing: Commons.Style.space(5)
+                    Repeater {
+                      model: root.cuModels
+                      delegate: Rectangle {
+                        width: cuLbl.implicitWidth + Commons.Style.space(14)
+                        height: Commons.Style.space(26)
+                        radius: Math.max(4, root.panelRadius - 4)
+                        color: root.cuModel === modelData.id ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                        Text {
+                          id: cuLbl
+                          anchors.centerIn: parent
+                          text: modelData.label
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.bodySmall
+                          color: root.cuModel === modelData.id ? Commons.Color.background : root.surfaceText
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: {
+                            root.cuModel = modelData.id
+                            root.sendCtl({ cmd: "set_live_config", config: { cuModel: modelData.id }, reconnect: false })
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  Text {
+                    text: "VOICE & VAD"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  Flow {
+                    width: parent.width
+                    spacing: Commons.Style.space(5)
+                    Repeater {
+                      model: root.availableVoices
+                      delegate: Rectangle {
+                        width: voiceTxt.implicitWidth + Commons.Style.space(12)
+                        height: Commons.Style.space(24)
+                        radius: 12
+                        color: root.configuredVoice === modelData ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                        Text {
+                          id: voiceTxt
+                          anchors.centerIn: parent
+                          text: modelData
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.bodySmall
+                          color: root.configuredVoice === modelData ? Commons.Color.background : root.surfaceText
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: {
+                            root.configuredVoice = modelData
+                            root.sendCtl({ cmd: "set_live_config", config: { voice: modelData } })
+                          }
+                        }
+                      }
+                    }
+                  }
+
+                  RowLayout {
+                    width: parent.width
+                    spacing: Commons.Style.space(8)
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: Commons.Style.space(26)
+                      radius: Math.max(4, root.panelRadius - 4)
+                      color: root.vadMode === "auto" ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                      Text {
+                        anchors.centerIn: parent
+                        text: "Auto VAD"
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.bodySmall
+                        color: root.vadMode === "auto" ? Commons.Color.background : root.surfaceText
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          root.vadMode = "auto"
+                          root.sendCtl({ cmd: "set_live_config", config: { vadMode: "auto" } })
+                        }
+                      }
+                    }
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: Commons.Style.space(26)
+                      radius: Math.max(4, root.panelRadius - 4)
+                      color: root.vadMode === "manual" ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                      Text {
+                        anchors.centerIn: parent
+                        text: "Manual PTT"
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.bodySmall
+                        color: root.vadMode === "manual" ? Commons.Color.background : root.surfaceText
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          root.vadMode = "manual"
+                          root.sendCtl({ cmd: "set_live_config", config: { vadMode: "manual" } })
+                        }
+                      }
+                    }
+                  }
+
+                  Text {
+                    text: "WAKE WORD (\"APSARA\")"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  RowLayout {
+                    width: parent.width
+                    spacing: Commons.Style.space(6)
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: Commons.Style.space(26)
+                      radius: Math.max(4, root.panelRadius - 4)
+                      color: root.wakewordEnabled ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                      Text {
+                        anchors.centerIn: parent
+                        text: root.wakewordEnabled ? "Wake: ON" : "Wake: OFF"
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.bodySmall
+                        color: root.wakewordEnabled ? Commons.Color.background : root.surfaceText
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          var nextVal = !root.wakewordEnabled
+                          root.wakewordEnabled = nextVal
+                          root.sendCtl({ cmd: "set_wakeword", config: { enabled: nextVal } })
+                        }
+                      }
+                    }
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: Commons.Style.space(26)
+                      radius: Math.max(4, root.panelRadius - 4)
+                      color: root.wakewordGreeting ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.06)
+                      border.width: 1
+                      border.color: root.wakewordGreeting ? Commons.Color.accent : root.surfaceBorder
+                      Text {
+                        anchors.centerIn: parent
+                        text: root.wakewordGreeting ? "Greet: ON" : "Greet: OFF"
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.bodySmall
+                        color: root.surfaceText
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          var nextVal = !root.wakewordGreeting
+                          root.wakewordGreeting = nextVal
+                          root.sendCtl({ cmd: "set_wakeword", config: { wakeGreeting: nextVal } })
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // 2. Desktop Automation Card (Goal + Live Preview + Gate + Step Log)
+        Loader {
+          id: automationLoader
+          active: root.showAutomationCard && (root.cuGoal !== "" || cuStepsModel.count > 0 || root.pendingGate !== null)
+          visible: active
+          anchors.right: parent.right
+          sourceComponent: automationComponent
+        }
+
+        Component {
+          id: automationComponent
+          Rectangle {
+            width: Commons.Style.space(420)
+            implicitWidth: Commons.Style.space(420)
+            height: Math.min(Commons.Style.space(380), Math.max(Commons.Style.space(100), autoCol.implicitHeight + Commons.Style.space(22)))
+            implicitHeight: height
+            radius: root.panelRadius
+            color: root.surfaceBg
+            border.width: 1
+            border.color: root.pendingGate !== null ? "#fbbf24" : (root.automationRunning ? Commons.Color.accent : root.surfaceBorder)
+
+            ColumnLayout {
+              id: autoCol
+              anchors.fill: parent
+              anchors.margins: Commons.Style.space(10)
+              spacing: Commons.Style.space(7)
+
+              // Status + Controls header
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Commons.Style.space(6)
+                Rectangle {
+                  height: 18
+                  width: autoBadgeLbl.implicitWidth + 12
+                  radius: 9
+                  color: root.pendingGate !== null || root.cuStatus === "take_control"
+                    ? Qt.rgba(251 / 255, 191 / 255, 36 / 255, 0.22)
+                    : (root.cuStatus === "error" || root.cuStatus === "blocked")
+                      ? Qt.rgba(248 / 255, 113 / 255, 113 / 255, 0.22)
+                      : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20)
+                  Text {
+                    id: autoBadgeLbl
+                    anchors.centerIn: parent
+                    text: root.cuStatus === "take_control"
+                      ? "TAKE CONTROL"
+                      : root.cuStatus === "running"
+                        ? (root.cuNode !== "" && root.cuNode !== "idle" ? root.cuNode.toUpperCase() : "ACTING") + " (" + cuStepsModel.count + ")"
+                        : root.cuStatus === "awaiting_approval"
+                          ? "APPROVAL NEEDED"
+                          : root.cuStatus.toUpperCase()
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: root.pendingGate !== null || root.cuStatus === "take_control" ? "#fbbf24" : (root.cuStatus === "error" || root.cuStatus === "blocked" ? "#fca5a5" : Commons.Color.accent)
+                  }
+                }
+                Text {
+                  text: root.cuModel.replace("gemini-", "") + (root.cuJevCount > 0 ? " · JEV:" + root.cuJevCount : "") + (root.cuMonitor !== "" ? " · " + root.cuMonitor : "")
+                  textFormat: Text.PlainText
+                  font.family: Commons.Style.font.family
+                  font.pixelSize: Commons.Style.font.caption
+                  color: Commons.Color.muted
+                  elide: Text.ElideRight
+                  Layout.fillWidth: true
+                }
+                Rectangle {
+                  visible: root.cuStatus === "running"
+                  height: 20
+                  width: tcChipLbl.implicitWidth + 12
+                  radius: 10
+                  color: Qt.rgba(251 / 255, 191 / 255, 36 / 255, 0.20)
+                  border.width: 1
+                  border.color: Qt.rgba(251 / 255, 191 / 255, 36 / 255, 0.55)
+                  Text {
+                    id: tcChipLbl
+                    anchors.centerIn: parent
+                    text: "Take Control"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: "#fde047"
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.sendCtl({ cmd: "take_control", reason: "User clicked Take Control" })
+                  }
+                }
+                Rectangle {
+                  visible: root.cuPreviewDataUri !== ""
+                  height: 20
+                  width: prevChipLbl.implicitWidth + 12
+                  radius: 10
+                  color: root.showPreviewThumb ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
+                  Text {
+                    id: prevChipLbl
+                    anchors.centerIn: parent
+                    text: root.showPreviewThumb ? "Hide Preview" : "Preview"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    color: root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.showPreviewThumb = !root.showPreviewThumb
+                  }
+                }
+                Rectangle {
+                  visible: root.automationRunning
+                  height: 20
+                  width: stopChipLbl.implicitWidth + 12
+                  radius: 10
+                  color: Qt.rgba(248 / 255, 113 / 255, 113 / 255, 0.24)
+                  Text {
+                    id: stopChipLbl
+                    anchors.centerIn: parent
+                    text: "Stop"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: "#fca5a5"
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.sendCtl({ cmd: "stop_automation" })
+                  }
+                }
+                Rectangle {
+                  visible: !root.automationRunning
+                  height: 20
+                  width: 20
+                  radius: 10
+                  color: Qt.rgba(1, 1, 1, 0.07)
+                  Text {
+                    anchors.centerIn: parent
+                    text: "✕"
+                    textFormat: Text.PlainText
+                    font.pixelSize: 10
+                    color: root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.showAutomationCard = false
+                  }
+                }
+              }
+
+              // Goal summary
+              Text {
+                Layout.fillWidth: true
+                text: root.cuGoal
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.bodySmall
+                font.bold: true
+                color: root.surfaceText
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+              }
+
+              // OpenMUSE-style Take Control / Hand Back Card
+              Rectangle {
+                visible: root.cuStatus === "take_control"
+                Layout.fillWidth: true
+                implicitHeight: tcCol.implicitHeight + 14
+                radius: Math.max(6, root.panelRadius - 2)
+                color: Qt.rgba(251 / 255, 191 / 255, 36 / 255, 0.14)
+                border.width: 1
+                border.color: "#fbbf24"
+                ColumnLayout {
+                  id: tcCol
+                  anchors.fill: parent
+                  anchors.margins: 7
+                  spacing: 5
+                  Text {
+                    Layout.fillWidth: true
+                    text: "Human Control Active — act on screen, then hand back"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    font.bold: true
+                    color: "#fde047"
+                    wrapMode: Text.WordWrap
+                  }
+                  Text {
+                    Layout.fillWidth: true
+                    visible: root.cuTakeControlReason !== ""
+                    text: root.cuTakeControlReason
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    color: root.surfaceText
+                    wrapMode: Text.WordWrap
+                  }
+                  Rectangle {
+                    Layout.fillWidth: true
+                    height: 26
+                    radius: 6
+                    color: "#34d399"
+                    Text {
+                      anchors.centerIn: parent
+                      text: "Hand Back to Gemini"
+                      textFormat: Text.PlainText
+                      font.bold: true
+                      font.pixelSize: Commons.Style.font.bodySmall
+                      color: "#052e16"
+                    }
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.sendCtl({ cmd: "hand_back_control", note: "Desktop user handed back control" })
+                    }
+                  }
+                }
+              }
+
+              // Confirmation Gate Card
+              Rectangle {
+                visible: root.pendingGate !== null
+                Layout.fillWidth: true
+                implicitHeight: gateCol.implicitHeight + 14
+                radius: Math.max(6, root.panelRadius - 2)
+                color: Qt.rgba(251 / 255, 191 / 255, 36 / 255, 0.14)
+                border.width: 1
+                border.color: "#fbbf24"
+                ColumnLayout {
+                  id: gateCol
+                  anchors.fill: parent
+                  anchors.margins: 7
+                  spacing: 5
+                  Text {
+                    Layout.fillWidth: true
+                    text: root.pendingGate ? ("Approve? " + root.pendingGate.intent) : ""
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    font.bold: true
+                    color: "#fde047"
+                    wrapMode: Text.WordWrap
+                  }
+                  Text {
+                    Layout.fillWidth: true
+                    visible: root.pendingGate && root.pendingGate.explanation !== ""
+                    text: root.pendingGate ? root.pendingGate.explanation : ""
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    color: root.surfaceText
+                    wrapMode: Text.WordWrap
+                  }
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: 26
+                      radius: 6
+                      color: Qt.rgba(248 / 255, 113 / 255, 113 / 255, 0.22)
+                      border.width: 1
+                      border.color: "#f87171"
+                      Text {
+                        anchors.centerIn: parent
+                        text: "Deny"
+                        textFormat: Text.PlainText
+                        font.bold: true
+                        font.pixelSize: Commons.Style.font.bodySmall
+                        color: "#fca5a5"
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.pendingGate) root.sendCtl({ cmd: "reply_gate", gateId: root.pendingGate.gateId, approved: false })
+                      }
+                    }
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: 26
+                      radius: 6
+                      color: "#34d399"
+                      Text {
+                        anchors.centerIn: parent
+                        text: "Approve"
+                        textFormat: Text.PlainText
+                        font.bold: true
+                        font.pixelSize: Commons.Style.font.bodySmall
+                        color: "#052e16"
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.pendingGate) root.sendCtl({ cmd: "reply_gate", gateId: root.pendingGate.gateId, approved: true })
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Live Screenshot Preview Thumbnail
+              Rectangle {
+                visible: root.showPreviewThumb && root.cuPreviewDataUri !== ""
+                Layout.fillWidth: true
+                height: 124
+                radius: Math.max(6, root.panelRadius - 2)
+                color: Qt.rgba(0, 0, 0, 0.35)
+                border.width: 1
+                border.color: root.surfaceBorder
+                clip: true
+                Image {
+                  anchors.fill: parent
+                  anchors.margins: 2
+                  source: root.cuPreviewDataUri
+                  fillMode: Image.PreserveAspectFit
+                  asynchronous: true
+                  cache: false
+                }
+              }
+
+              // Current model thought
+              Text {
+                visible: root.cuThought !== "" && root.automationRunning
+                Layout.fillWidth: true
+                text: root.cuThought
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.italic: true
+                color: "#7dd3fc"
+                elide: Text.ElideRight
+              }
+
+              // Scrollable step trace
+              Flickable {
+                visible: cuStepsModel.count > 0
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                implicitHeight: Math.min(115, stepsCol.implicitHeight)
+                contentWidth: width
+                contentHeight: stepsCol.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                Column {
+                  id: stepsCol
+                  width: parent.width
+                  spacing: 3
+                  Repeater {
+                    model: cuStepsModel
+                    delegate: Row {
+                      width: stepsCol.width
+                      spacing: 5
+                      Text {
+                        text: stepStatus === "done" ? "✓" : ((stepStatus === "error" || stepStatus === "blocked" || stepStatus === "denied") ? "!" : "⋯")
+                        textFormat: Text.PlainText
+                        font.pixelSize: Commons.Style.font.caption
+                        font.bold: true
+                        color: stepStatus === "done" ? "#34d399" : ((stepStatus === "error" || stepStatus === "blocked" || stepStatus === "denied") ? "#f87171" : Commons.Color.accent)
+                      }
+                      Rectangle {
+                        height: 15
+                        width: srcBadgeLbl.implicitWidth + 6
+                        radius: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        color: stepSource === "jev"
+                          ? Qt.rgba(52 / 255, 211 / 255, 153 / 255, 0.22)
+                          : stepSource === "os"
+                            ? Qt.rgba(56 / 255, 189 / 255, 248 / 255, 0.22)
+                            : stepSource === "human"
+                              ? Qt.rgba(251 / 255, 191 / 255, 36 / 255, 0.22)
+                              : Qt.rgba(148 / 255, 163 / 255, 184 / 255, 0.18)
+                        Text {
+                          id: srcBadgeLbl
+                          anchors.centerIn: parent
+                          text: stepSource === "jev" ? "JEV" : (stepSource === "os" ? "OS" : (stepSource === "human" ? "H" : "CU"))
+                          textFormat: Text.PlainText
+                          font.pixelSize: 9
+                          font.bold: true
+                          color: stepSource === "jev" ? "#6ee7b7" : (stepSource === "os" ? "#7dd3fc" : (stepSource === "human" ? "#fde047" : Commons.Color.muted))
+                        }
+                      }
+                      Text {
+                        width: Math.max(70, parent.width - 122)
+                        text: "#" + seq + " " + intent
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
+                        color: root.surfaceText
+                        elide: Text.ElideRight
+                      }
+                      Text {
+                        width: 68
+                        horizontalAlignment: Text.AlignRight
+                        text: argsSummary
+                        textFormat: Text.PlainText
+                        font.pixelSize: 10
+                        color: Commons.Color.muted
+                        elide: Text.ElideRight
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Outcome summary
+              Text {
+                visible: root.cuSummary !== "" && !root.automationRunning
+                Layout.fillWidth: true
+                text: root.cuSummary
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                color: (root.cuStatus === "error" || root.cuStatus === "blocked") ? "#fca5a5" : "#34d399"
+                wrapMode: Text.WordWrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+              }
+            }
+          }
+        }
+
+        // 3. Streaming Voice Transcript Card (compact, toggleable)
+        Loader {
+          id: transcriptLoader
+          active: root.showTranscriptCard && transcriptModel.count > 0
+          visible: active
+          anchors.right: parent.right
+          sourceComponent: transcriptComponent
+        }
+
+        Component {
+          id: transcriptComponent
+          Rectangle {
+            width: Commons.Style.space(420)
+            implicitWidth: Commons.Style.space(420)
+            readonly property real maxBodyH: root.transcriptExpanded ? Commons.Style.space(260) : Commons.Style.space(135)
+            height: Math.min(maxBodyH, Math.max(Commons.Style.space(62), transcriptCol.implicitHeight + Commons.Style.space(40)))
+            implicitHeight: height
+            radius: root.panelRadius
+            color: root.surfaceBg
+            border.width: 1
+            border.color: root.voiceSpeaking ? Commons.Color.accent : root.surfaceBorder
+
+            HoverHandler {
+              onHoveredChanged: root.transcriptHovered = hovered
+            }
+
+            ColumnLayout {
+              anchors.fill: parent
+              anchors.margins: Commons.Style.space(10)
+              spacing: Commons.Style.space(6)
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Commons.Style.space(6)
+                Rectangle {
+                  height: 18
+                  width: hdrBadgeLbl.implicitWidth + 12
+                  radius: 9
+                  color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20)
+                  Text {
+                    id: hdrBadgeLbl
+                    anchors.centerIn: parent
+                    text: root.activityBadge !== "" ? root.activityBadge : "VOICE"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.accent
+                  }
+                }
+                Item { Layout.fillWidth: true }
+                Rectangle {
+                  height: 20
+                  width: expChipLbl.implicitWidth + 12
+                  radius: 10
+                  color: Qt.rgba(1, 1, 1, 0.07)
+                  Text {
+                    id: expChipLbl
+                    anchors.centerIn: parent
+                    text: root.transcriptExpanded ? "Compact" : "Expand"
+                    textFormat: Text.PlainText
+                    font.pixelSize: Commons.Style.font.caption
+                    color: root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.transcriptExpanded = !root.transcriptExpanded
+                  }
+                }
+                Rectangle {
+                  height: 20
+                  width: clrChipLbl.implicitWidth + 12
+                  radius: 10
+                  color: Qt.rgba(1, 1, 1, 0.06)
+                  Text {
+                    id: clrChipLbl
+                    anchors.centerIn: parent
+                    text: "Clear"
+                    textFormat: Text.PlainText
+                    font.pixelSize: Commons.Style.font.caption
+                    color: Commons.Color.muted
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.clearTranscript()
+                  }
+                }
+                Rectangle {
+                  height: 20
+                  width: 20
+                  radius: 10
+                  color: Qt.rgba(1, 1, 1, 0.06)
+                  Text {
+                    anchors.centerIn: parent
+                    text: "✕"
+                    textFormat: Text.PlainText
+                    font.pixelSize: Commons.Style.font.caption
+                    color: root.surfaceText
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.showTranscriptCard = false
+                  }
+                }
+              }
+
+              Flickable {
+                id: transcriptFlick
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: width
+                contentHeight: transcriptCol.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+
+                onContentYChanged: {
+                  if (root._programmaticScroll) return
+                  var dist = (contentHeight - height) - contentY
+                  root.transcriptPinned = !(dist > 28 && contentHeight > height)
+                }
+                onContentHeightChanged: {
+                  if (root.transcriptPinned) Qt.callLater(root.scrollTranscriptToBottom)
+                }
+
+                Column {
+                  id: transcriptCol
+                  width: transcriptFlick.width
+                  spacing: Commons.Style.space(5)
+                  Repeater {
+                    model: transcriptModel
+                    delegate: Row {
+                      id: turnRow
+                      required property string role
+                      required property string badge
+                      required property string entryText
+                      required property bool streaming
+                      width: transcriptCol.width
+                      spacing: Commons.Style.space(6)
+                      Rectangle {
+                        visible: turnRow.badge !== ""
+                        width: Math.max(24, turnBadgeLbl.implicitWidth + 10)
+                        height: 16
+                        radius: 8
+                        color: turnRow.role === "user" ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
+                        Text {
+                          id: turnBadgeLbl
+                          anchors.centerIn: parent
+                          text: turnRow.badge
+                          textFormat: Text.PlainText
+                          font.pixelSize: 9
+                          font.bold: true
+                          color: turnRow.role === "user" ? Commons.Color.muted : Commons.Color.accent
+                        }
+                      }
+                      Text {
+                        width: Math.max(40, transcriptCol.width - (turnRow.badge !== "" ? (turnBadgeLbl.implicitWidth + 24) : 4))
+                        text: turnRow.streaming ? (turnRow.entryText + " ▋") : turnRow.entryText
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.bodySmall
+                        color: turnRow.role === "user" ? Commons.Color.muted : root.surfaceText
+                        wrapMode: Text.WordWrap
+                      }
+                    }
+                  }
+                }
+              }
+
+              Connections {
+                target: root
+                function onTranscriptUpdated() {
+                  if (root.transcriptPinned) {
+                    var maxY = Math.max(0, transcriptFlick.contentHeight - transcriptFlick.height)
+                    root._programmaticScroll = true
+                    transcriptFlick.contentY = maxY
+                    root._programmaticScroll = false
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // 4. Inline Automation Task / PTT Bar
+        Loader {
+          id: textBarLoader
+          active: root.showTextBar || root.vadMode === "manual"
+          visible: active
+          anchors.right: parent.right
+          sourceComponent: textBarComponent
+        }
+
+        Component {
+          id: textBarComponent
+          Rectangle {
+            width: Commons.Style.space(420)
+            height: Commons.Style.space(40)
+            implicitWidth: Commons.Style.space(420)
+            implicitHeight: Commons.Style.space(40)
+            radius: 20
+            color: root.surfaceBg
+            border.width: 1
+            border.color: root.surfaceBorder
+
+            RowLayout {
+              anchors.fill: parent
+              anchors.leftMargin: Commons.Style.space(8)
+              anchors.rightMargin: Commons.Style.space(6)
+              spacing: Commons.Style.space(6)
+
+              Rectangle {
+                visible: root.vadMode === "manual" && root.voiceConnected
+                width: Commons.Style.space(74)
                 height: Commons.Style.space(28)
-                radius: Math.max(4, root.panelRadius - 4)
-                color: root.drawerTab === modelData.key ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                radius: 14
+                color: root.pttPressed ? Commons.Color.accent : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
                 Text {
                   anchors.centerIn: parent
-                  text: modelData.label
+                  text: root.pttPressed ? "Live..." : "Hold PTT"
                   textFormat: Text.PlainText
                   font.family: Commons.Style.font.family
                   font.pixelSize: Commons.Style.font.bodySmall
                   font.bold: true
-                  color: root.drawerTab === modelData.key ? Commons.Color.background : root.surfaceText
+                  color: root.pttPressed ? Commons.Color.background : Commons.Color.accent
                 }
                 MouseArea {
                   anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.drawerTab = modelData.key
-                }
-              }
-            }
-          }
-
-          // Tab 1: Gemini Live Settings
-          Flickable {
-            visible: root.drawerTab === "live"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            contentHeight: liveCol.implicitHeight
-            clip: true
-
-            Column {
-              id: liveCol
-              width: parent.width
-              spacing: Commons.Style.space(10)
-
-              Text {
-                text: "LIVE MODEL"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: Commons.Color.muted
-              }
-
-              GridLayout {
-                width: parent.width
-                columns: 2
-                columnSpacing: Commons.Style.space(6)
-                rowSpacing: Commons.Style.space(6)
-                Repeater {
-                  model: root.liveModels
-                  delegate: Rectangle {
-                    Layout.fillWidth: true
-                    height: Commons.Style.space(30)
-                    radius: Math.max(4, root.panelRadius - 4)
-                    color: root.configuredModel === modelData.id ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.05)
-                    border.width: 1
-                    border.color: root.configuredModel === modelData.id ? Commons.Color.accent : root.surfaceBorder
-                    Text {
-                      anchors.centerIn: parent
-                      text: modelData.label
-                      textFormat: Text.PlainText
-                      font.family: Commons.Style.font.family
-                      font.pixelSize: Commons.Style.font.bodySmall
-                      color: root.surfaceText
-                    }
-                    MouseArea {
-                      anchors.fill: parent
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: {
-                        root.configuredModel = modelData.id
-                        root.sendCtl({ cmd: "set_live_config", config: { model: modelData.id } })
-                      }
-                    }
-                  }
+                  onPressed: { root.pttPressed = true; root.sendCtl({ cmd: "ptt_start" }) }
+                  onReleased: { root.pttPressed = false; root.sendCtl({ cmd: "ptt_end" }) }
                 }
               }
 
-              Text {
-                text: "VOICE & TURN DETECTION (VAD)"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: Commons.Color.muted
-              }
-
-              Flow {
-                width: parent.width
-                spacing: Commons.Style.space(5)
-                Repeater {
-                  model: root.availableVoices
-                  delegate: Rectangle {
-                    width: voiceTxt.implicitWidth + Commons.Style.space(14)
-                    height: Commons.Style.space(24)
-                    radius: 12
-                    color: root.configuredVoice === modelData ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                    Text {
-                      id: voiceTxt
-                      anchors.centerIn: parent
-                      text: modelData
-                      textFormat: Text.PlainText
-                      font.family: Commons.Style.font.family
-                      font.pixelSize: Commons.Style.font.bodySmall
-                      color: root.configuredVoice === modelData ? Commons.Color.background : root.surfaceText
-                    }
-                    MouseArea {
-                      anchors.fill: parent
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: {
-                        root.configuredVoice = modelData
-                        root.sendCtl({ cmd: "set_live_config", config: { voice: modelData } })
-                      }
-                    }
-                  }
-                }
-              }
-
-              RowLayout {
-                width: parent.width
-                spacing: Commons.Style.space(8)
-                Rectangle {
-                  Layout.fillWidth: true
-                  height: Commons.Style.space(28)
-                  radius: Math.max(4, root.panelRadius - 4)
-                  color: root.vadMode === "auto" ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                  Text {
-                    anchors.centerIn: parent
-                    text: "Auto VAD"
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    color: root.vadMode === "auto" ? Commons.Color.background : root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    onClicked: {
-                      root.vadMode = "auto"
-                      root.sendCtl({ cmd: "set_live_config", config: { vadMode: "auto" } })
-                    }
-                  }
-                }
-                Rectangle {
-                  Layout.fillWidth: true
-                  height: Commons.Style.space(28)
-                  radius: Math.max(4, root.panelRadius - 4)
-                  color: root.vadMode === "manual" ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                  Text {
-                    anchors.centerIn: parent
-                    text: "Manual PTT"
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    color: root.vadMode === "manual" ? Commons.Color.background : root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    onClicked: {
-                      root.vadMode = "manual"
-                      root.sendCtl({ cmd: "set_live_config", config: { vadMode: "manual" } })
-                    }
-                  }
-                }
-              }
-
-              Text {
-                text: "LIVE THINKING (GEMINI 4 LIVE)"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: Commons.Color.muted
-              }
-
-              RowLayout {
-                width: parent.width
-                spacing: Commons.Style.space(5)
-                Repeater {
-                  model: [
-                    { key: "off", label: "Off" },
-                    { key: "minimal", label: "Min" },
-                    { key: "low", label: "Low" },
-                    { key: "medium", label: "Med" },
-                    { key: "high", label: "High" }
-                  ]
-                  delegate: Rectangle {
-                    Layout.fillWidth: true
-                    height: Commons.Style.space(26)
-                    radius: Math.max(4, root.panelRadius - 4)
-                    color: root.thinkingLevel === modelData.key ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                    Text {
-                      anchors.centerIn: parent
-                      text: modelData.label
-                      textFormat: Text.PlainText
-                      font.family: Commons.Style.font.family
-                      font.pixelSize: Commons.Style.font.caption
-                      color: root.thinkingLevel === modelData.key ? Commons.Color.background : root.surfaceText
-                    }
-                    MouseArea {
-                      anchors.fill: parent
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: {
-                        root.thinkingLevel = modelData.key
-                        root.sendCtl({ cmd: "set_live_config", config: { thinkingLevel: modelData.key } })
-                      }
-                    }
-                  }
-                }
-                Rectangle {
-                  width: Commons.Style.space(76)
-                  height: Commons.Style.space(26)
-                  radius: Math.max(4, root.panelRadius - 4)
-                  color: root.includeThoughts ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.06)
-                  border.width: 1
-                  border.color: root.includeThoughts ? Commons.Color.accent : root.surfaceBorder
-                  Text {
-                    anchors.centerIn: parent
-                    text: root.includeThoughts ? "Thoughts" : "NoThk"
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.caption
-                    color: root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      var nextVal = !root.includeThoughts
-                      root.includeThoughts = nextVal
-                      root.sendCtl({ cmd: "set_live_config", config: { includeThoughts: nextVal } })
-                    }
-                  }
-                }
-              }
-
-              Text {
-                text: "PROACTIVE VISION & AUDIO"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: Commons.Color.muted
-              }
-
-              RowLayout {
-                width: parent.width
-                spacing: Commons.Style.space(8)
-                Rectangle {
-                  Layout.fillWidth: true
-                  height: Commons.Style.space(28)
-                  radius: Math.max(4, root.panelRadius - 4)
-                  color: root.proactiveVideo ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                  Text {
-                    anchors.centerIn: parent
-                    text: root.proactiveVideo ? "Proactive Video: ON" : "Proactive Video: OFF"
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    color: root.proactiveVideo ? Commons.Color.background : root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      var nextVal = !root.proactiveVideo
-                      root.proactiveVideo = nextVal
-                      if (nextVal) root.proactiveAudio = true
-                      root.sendCtl({
-                        cmd: "set_live_config",
-                        config: {
-                          proactiveVideo: nextVal,
-                          proactiveAudio: nextVal ? true : root.proactiveAudio
-                        }
-                      })
-                    }
-                  }
-                }
-                Rectangle {
-                  Layout.fillWidth: true
-                  height: Commons.Style.space(28)
-                  radius: Math.max(4, root.panelRadius - 4)
-                  color: root.proactiveAudio ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.06)
-                  border.width: 1
-                  border.color: root.proactiveAudio ? Commons.Color.accent : root.surfaceBorder
-                  Text {
-                    anchors.centerIn: parent
-                    text: root.proactiveAudio ? "Proactive Audio: ON" : "Proactive Audio: OFF"
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    color: root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      var nextVal = !root.proactiveAudio
-                      root.proactiveAudio = nextVal
-                      if (!nextVal) root.proactiveVideo = false
-                      root.sendCtl({
-                        cmd: "set_live_config",
-                        config: {
-                          proactiveAudio: nextVal,
-                          proactiveVideo: nextVal ? root.proactiveVideo : false
-                        }
-                      })
-                    }
-                  }
-                }
-              }
-
-              Text {
-                text: "WAKE WORD (\"APSARA\")"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: Commons.Color.muted
-              }
-
-              RowLayout {
-                width: parent.width
-                spacing: Commons.Style.space(8)
-                Rectangle {
-                  Layout.fillWidth: true
-                  height: Commons.Style.space(28)
-                  radius: Math.max(4, root.panelRadius - 4)
-                  color: root.wakewordEnabled ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                  Text {
-                    anchors.centerIn: parent
-                    text: root.wakewordEnabled ? "Wake Word: ON" : "Wake Word: OFF"
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    color: root.wakewordEnabled ? Commons.Color.background : root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      var nextVal = !root.wakewordEnabled
-                      root.wakewordEnabled = nextVal
-                      root.sendCtl({ cmd: "set_wakeword", config: { enabled: nextVal } })
-                    }
-                  }
-                }
-                Rectangle {
-                  Layout.fillWidth: true
-                  height: Commons.Style.space(28)
-                  radius: Math.max(4, root.panelRadius - 4)
-                  color: root.wakewordGreeting ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.06)
-                  border.width: 1
-                  border.color: root.wakewordGreeting ? Commons.Color.accent : root.surfaceBorder
-                  Text {
-                    anchors.centerIn: parent
-                    text: root.wakewordGreeting ? "Greet: ON" : "Greet: OFF"
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    color: root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      var nextVal = !root.wakewordGreeting
-                      root.wakewordGreeting = nextVal
-                      root.sendCtl({ cmd: "set_wakeword", config: { wakeGreeting: nextVal } })
-                    }
-                  }
-                }
-                Rectangle {
-                  width: Commons.Style.space(88)
-                  height: Commons.Style.space(28)
-                  radius: Math.max(4, root.panelRadius - 4)
-                  color: Qt.rgba(1, 1, 1, 0.08)
-                  border.width: 1
-                  border.color: root.surfaceBorder
-                  Text {
-                    anchors.centerIn: parent
-                    text: "Preview 󰕾"
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    color: root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.sendCtl({ cmd: "preview_wakeword_sound", sound: root.wakewordSound })
-                  }
-                }
-              }
-
-              Text {
-                text: "SENSITIVITY"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: Commons.Color.muted
-              }
-
-              RowLayout {
-                width: parent.width
-                spacing: Commons.Style.space(6)
-                Repeater {
-                  model: [
-                    { label: "Sensitive (0.55)", value: 0.55 },
-                    { label: "Balanced (0.65)", value: 0.65 },
-                    { label: "Strict (0.75)", value: 0.75 }
-                  ]
-                  delegate: Rectangle {
-                    Layout.fillWidth: true
-                    height: Commons.Style.space(24)
-                    radius: Math.max(4, root.panelRadius - 5)
-                    readonly property bool selected: Math.abs(root.wakewordThreshold - modelData.value) < 0.04
-                    color: selected ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                    Text {
-                      anchors.centerIn: parent
-                      text: modelData.label
-                      textFormat: Text.PlainText
-                      font.family: Commons.Style.font.family
-                      font.pixelSize: Commons.Style.font.caption
-                      color: parent.selected ? Commons.Color.background : root.surfaceText
-                    }
-                    MouseArea {
-                      anchors.fill: parent
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: {
-                        root.wakewordThreshold = modelData.value
-                        root.sendCtl({ cmd: "set_wakeword", config: { threshold: modelData.value } })
-                      }
-                    }
-                  }
-                }
-              }
-
-              Text {
-                text: "WAKE TRIGGER SOUND"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: Commons.Color.muted
-              }
-
-              Flow {
-                width: parent.width
-                spacing: Commons.Style.space(6)
-                Repeater {
-                  model: root.wakewordSounds
-                  delegate: Rectangle {
-                    width: sndLbl.implicitWidth + Commons.Style.space(14)
-                    height: Commons.Style.space(24)
-                    radius: Math.max(4, root.panelRadius - 5)
-                    color: root.wakewordSound === modelData.id ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                    border.width: root.wakewordSound === modelData.id ? 0 : 1
-                    border.color: Qt.rgba(1, 1, 1, 0.08)
-                    Text {
-                      id: sndLbl
-                      anchors.centerIn: parent
-                      text: modelData.label
-                      textFormat: Text.PlainText
-                      font.family: Commons.Style.font.family
-                      font.pixelSize: Commons.Style.font.caption
-                      color: root.wakewordSound === modelData.id ? Commons.Color.background : root.surfaceText
-                    }
-                    MouseArea {
-                      anchors.fill: parent
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: {
-                        root.wakewordSound = modelData.id
-                        root.sendCtl({ cmd: "set_wakeword", config: { sound: modelData.id } })
-                        root.sendCtl({ cmd: "preview_wakeword_sound", sound: modelData.id })
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          // Tab 2: Gemini 4 Background Agents
-          ColumnLayout {
-            visible: root.drawerTab === "agents"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            spacing: Commons.Style.space(8)
-
-            Flow {
-              Layout.fillWidth: true
-              spacing: Commons.Style.space(4)
-              Repeater {
-                model: [
-                  { id: "gemini-4-hydrogen", label: "4 Hydrogen" },
-                  { id: "gemini-4-neon", label: "4 Neon" },
-                  { id: "gemini-4-carbon", label: "4 Carbon" },
-                  { id: "deep-research-preview-04-2026", label: "Deep Research" },
-                  { id: "antigravity-preview-09-2026", label: "Antigravity" }
-                ]
-                delegate: Rectangle {
-                  width: amLbl.implicitWidth + Commons.Style.space(12)
-                  height: Commons.Style.space(22)
-                  radius: 11
-                  color: root.selectedAgentModel === modelData.id ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.07)
-                  Text {
-                    id: amLbl
-                    anchors.centerIn: parent
-                    text: modelData.label
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.caption
-                    color: root.selectedAgentModel === modelData.id ? Commons.Color.background : root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    onClicked: root.selectedAgentModel = modelData.id
-                  }
-                }
-              }
-            }
-
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Commons.Style.space(5)
-              Text {
-                text: "Think:"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: Commons.Color.muted
-              }
-              Repeater {
-                model: ["low", "medium", "high", "xhigh"]
-                delegate: Rectangle {
-                  Layout.fillWidth: true
-                  height: Commons.Style.space(22)
-                  radius: 10
-                  readonly property bool isCapped: modelData === "xhigh" && (root.selectedAgentModel === "gemini-4-carbon" || root.selectedAgentModel === "gemini-4-argon")
-                  color: root.agentThinkingLevel === modelData ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
-                  opacity: isCapped ? 0.45 : 1.0
-                  Text {
-                    anchors.centerIn: parent
-                    text: modelData.toUpperCase()
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.caption
-                    color: root.agentThinkingLevel === modelData ? Commons.Color.background : root.surfaceText
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      root.agentThinkingLevel = modelData
-                      root.sendCtl({ cmd: "set_live_config", config: { agentThinkingLevel: modelData }, reconnect: false })
-                    }
-                  }
-                }
-              }
-            }
-
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Commons.Style.space(6)
               TextField {
-                id: agentPromptField
+                id: autoInputField
                 Layout.fillWidth: true
-                placeholderText: "Launch Gemini 4 background agent..."
+                placeholderText: root.voiceConnected ? "Tell Live voice or automate..." : "Tell Apsara what to do on desktop..."
                 color: root.surfaceText
                 font.family: Commons.Style.font.family
                 font.pixelSize: Commons.Style.font.bodySmall
-                background: Rectangle {
-                  color: Qt.rgba(1, 1, 1, 0.06)
-                  radius: 6
-                  border.width: 1
-                  border.color: root.surfaceBorder
-                }
-                onAccepted: runAgentBtn.trigger()
+                background: Item {}
+                onAccepted: runAutoBtn.send()
               }
+
               Rectangle {
-                id: runAgentBtn
-                width: Commons.Style.space(52)
-                height: Commons.Style.space(30)
-                radius: 6
+                id: runAutoBtn
+                width: Commons.Style.space(58)
+                height: Commons.Style.space(28)
+                radius: 14
                 color: Commons.Color.accent
-                function trigger() {
-                  var p = agentPromptField.text.trim()
-                  if (!p) return
-                  agentPromptField.text = ""
-                  root.sendCtl({
-                    cmd: "run_agent",
-                    model: root.selectedAgentModel,
-                    prompt: p,
-                    thinkingLevel: root.agentThinkingLevel
-                  })
+                function send() {
+                  var t = autoInputField.text.trim()
+                  if (!t) return
+                  autoInputField.text = ""
+                  if (root.voiceConnected) {
+                    root.sendCtl({ cmd: "send_text", text: t })
+                  } else {
+                    root.sendCtl({ cmd: "run_automation", goal: t, model: root.cuModel })
+                    root.showAutomationCard = true
+                  }
                 }
                 Text {
                   anchors.centerIn: parent
-                  text: "Run"
+                  text: root.voiceConnected ? "Send" : "Run"
                   textFormat: Text.PlainText
                   font.family: Commons.Style.font.family
                   font.pixelSize: Commons.Style.font.bodySmall
@@ -1203,697 +1708,159 @@ Item {
                 MouseArea {
                   anchors.fill: parent
                   cursorShape: Qt.PointingHandCursor
-                  onClicked: runAgentBtn.trigger()
-                }
-              }
-            }
-
-            ListView {
-              Layout.fillWidth: true
-              Layout.fillHeight: true
-              clip: true
-              spacing: Commons.Style.space(6)
-              model: root.agentsList
-              delegate: Rectangle {
-                width: ListView.view.width
-                height: agentCardCol.implicitHeight + Commons.Style.space(12)
-                radius: 8
-                color: Qt.rgba(1, 1, 1, 0.05)
-                border.width: 1
-                border.color: root.surfaceBorder
-                Column {
-                  id: agentCardCol
-                  anchors.fill: parent
-                  anchors.margins: Commons.Style.space(6)
-                  spacing: 3
-                  RowLayout {
-                    width: parent.width
-                    Text {
-                      text: String(modelData.modelLabel || modelData.model || "")
-                      textFormat: Text.PlainText
-                      font.family: Commons.Style.font.family
-                      font.pixelSize: Commons.Style.font.caption
-                      font.bold: true
-                      color: Commons.Color.accent
-                    }
-                    Text {
-                      text: "[" + String(modelData.status || "") + "]"
-                      textFormat: Text.PlainText
-                      font.family: Commons.Style.font.family
-                      font.pixelSize: Commons.Style.font.caption
-                      color: Commons.Color.muted
-                      Layout.fillWidth: true
-                    }
-                    Text {
-                      visible: modelData.status === "in_progress" || modelData.status === "queued"
-                      text: "Stop"
-                      textFormat: Text.PlainText
-                      font.family: Commons.Style.font.family
-                      font.pixelSize: Commons.Style.font.caption
-                      font.bold: true
-                      color: Commons.Color.urgent
-                      MouseArea {
-                        anchors.fill: parent
-                        onClicked: root.sendCtl({ cmd: "cancel_agent", taskId: modelData.id })
-                      }
-                    }
-                  }
-                  Text {
-                    width: parent.width
-                    text: String(modelData.prompt || "")
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    color: root.surfaceText
-                    elide: Text.ElideRight
-                  }
-                  Text {
-                    visible: Boolean(modelData.outputText)
-                    width: parent.width
-                    text: String(modelData.outputText || "").slice(0, 160)
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.caption
-                    color: Commons.Color.muted
-                    wrapMode: Text.WordWrap
-                    maximumLineCount: 3
-                    elide: Text.ElideRight
-                  }
-                }
-              }
-            }
-          }
-
-          // Tab 3: Tools Toggles
-          ListView {
-            visible: root.drawerTab === "tools"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            clip: true
-            spacing: Commons.Style.space(5)
-            model: root.toolsList
-            delegate: Rectangle {
-              width: ListView.view.width
-              height: Commons.Style.space(34)
-              radius: 7
-              color: modelData.enabled ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.14) : Qt.rgba(1, 1, 1, 0.04)
-              border.width: 1
-              border.color: modelData.enabled ? Commons.Color.accent : root.surfaceBorder
-              RowLayout {
-                anchors.fill: parent
-                anchors.margins: Commons.Style.space(8)
-                Text {
-                  text: (modelData.enabled ? "✓ " : "○ ") + String(modelData.name || modelData.id)
-                  textFormat: Text.PlainText
-                  font.family: Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.bodySmall
-                  font.bold: modelData.enabled
-                  color: root.surfaceText
-                  Layout.fillWidth: true
-                }
-                Text {
-                  text: modelData.async ? "ASYNC" : "SYNC"
-                  textFormat: Text.PlainText
-                  font.family: Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.caption
-                  color: Commons.Color.muted
-                }
-              }
-              MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                  var patch = {}
-                  patch[modelData.id] = !modelData.enabled
-                  root.sendCtl({ cmd: "update_tool", tools: patch })
+                  onClicked: runAutoBtn.send()
                 }
               }
             }
           }
         }
-          }
-      }
 
-      // 2. OpenGrokBot-style Auto-Scrolling Transcript Card (Lazy-loaded only when shown)
-      Loader {
-        id: transcriptLoader
-        active: root.showTranscriptCard && transcriptModel.count > 0
-        visible: active
-        anchors.right: parent.right
-        sourceComponent: transcriptComponent
-      }
-
-      Component {
-        id: transcriptComponent
+        // 5. Main Compact Floating Siri-Robot Automation Pill
         Rectangle {
-          id: transcriptCard
-          width: Commons.Style.space(420)
-          implicitWidth: Commons.Style.space(420)
-          readonly property real maxBodyH: root.transcriptExpanded ? Commons.Style.space(310) : Commons.Style.space(165)
-          height: Math.min(maxBodyH, Math.max(Commons.Style.space(66), transcriptCol.implicitHeight + Commons.Style.space(42)))
-          implicitHeight: height
-          radius: root.panelRadius
-        color: root.surfaceBg
-        border.width: 1
-        border.color: root.voiceSpeaking ? Commons.Color.accent : root.surfaceBorder
+          id: mainPill
+          anchors.right: parent.right
+          width: pillRow.implicitWidth + Commons.Style.space(24)
+          height: Commons.Style.space(72)
+          radius: height / 2
+          color: root.surfaceBg
+          border.width: 1
+          border.color: (root.voiceConnected || root.automationRunning) ? Commons.Color.accent : root.surfaceBorder
 
-        HoverHandler {
-          onHoveredChanged: root.transcriptHovered = hovered
-        }
+          Row {
+            id: pillRow
+            anchors.centerIn: parent
+            spacing: Commons.Style.space(10)
 
-        ColumnLayout {
-          anchors.fill: parent
-          anchors.margins: Commons.Style.space(10)
-          spacing: Commons.Style.space(6)
-
-          // Header strip with active speaker badge + Automatic Chips (Auto / Expand / Close)
-          RowLayout {
-            Layout.fillWidth: true
-            spacing: Commons.Style.space(6)
-
-            Rectangle {
-              height: 18
-              width: hdrBadgeLbl.implicitWidth + 12
-              radius: 9
-              color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20)
-              Text {
-                id: hdrBadgeLbl
-                anchors.centerIn: parent
-                text: root.activityBadge !== "" ? root.activityBadge : "TRANSCRIPT"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: Commons.Color.accent
-              }
-            }
-
-            Rectangle {
-              visible: root.voiceSpeaking || root.streamActive
-              width: 7
-              height: 7
-              radius: 4
-              color: Commons.Color.accent
-              SequentialAnimation on opacity {
-                running: root.voiceSpeaking || root.streamActive
-                loops: Animation.Infinite
-                NumberAnimation { from: 1.0; to: 0.3; duration: 480 }
-                NumberAnimation { from: 0.3; to: 1.0; duration: 480 }
-              }
-            }
-
-            Rectangle {
-              visible: root.thinkingActive
-              height: 18
-              width: thkTagLbl.implicitWidth + 10
-              radius: 9
-              color: Qt.rgba(250 / 255, 204 / 255, 21 / 255, 0.20)
-              Text {
-                id: thkTagLbl
-                anchors.centerIn: parent
-                text: "THINKING"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: 9
-                font.bold: true
-                color: "#fde047"
-              }
-            }
-
-            Rectangle {
-              visible: root.screenSharing && root.proactiveVideo
-              height: 18
-              width: proTagLbl.implicitWidth + 10
-              radius: 9
-              color: Qt.rgba(34 / 255, 211 / 255, 238 / 255, 0.18)
-              Text {
-                id: proTagLbl
-                anchors.centerIn: parent
-                text: "PROACTIVE VISION"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: 9
-                font.bold: true
-                color: "#22d3ee"
-              }
-            }
-
-            Item { Layout.fillWidth: true }
-
-            // Automatic auto-scroll / jump-to-live chip
-            Rectangle {
-              height: 20
-              width: autoChipLbl.implicitWidth + 14
-              radius: 10
-              color: root.transcriptPinned
-                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
-                : Qt.rgba(56 / 255, 189 / 255, 248 / 255, 0.28)
-              border.width: 1
-              border.color: root.transcriptPinned ? Commons.Color.accent : "#38bdf8"
-              Text {
-                id: autoChipLbl
-                anchors.centerIn: parent
-                text: root.transcriptPinned ? "Auto" : "↓ Live"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.bold: true
-                color: root.transcriptPinned ? Commons.Color.accent : "#7dd3fc"
-              }
-              MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                  if (!root.transcriptPinned) {
-                    root.transcriptPinned = true
-                    root.scrollTranscriptToBottom()
-                  } else {
-                    root.transcriptPinned = false
-                  }
-                }
-              }
-            }
-
-            // Expand / Compact chip
-            Rectangle {
-              height: 20
-              width: expChipLbl.implicitWidth + 14
-              radius: 10
-              color: root.transcriptExpanded ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.20) : Qt.rgba(1, 1, 1, 0.07)
-              Text {
-                id: expChipLbl
-                anchors.centerIn: parent
-                text: root.transcriptExpanded ? "Compact" : "Expand"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                color: root.surfaceText
-              }
-              MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                  root.transcriptExpanded = !root.transcriptExpanded
-                  if (root.transcriptPinned) Qt.callLater(root.scrollTranscriptToBottom)
-                }
-              }
-            }
-
-            // Clear chip
-            Rectangle {
-              visible: transcriptModel.count > 0
-              height: 20
-              width: clrChipLbl.implicitWidth + 12
-              radius: 10
-              color: clrChipHover.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.06)
-              Text {
-                id: clrChipLbl
-                anchors.centerIn: parent
-                text: "Clear"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                color: Commons.Color.muted
-              }
-              MouseArea {
-                id: clrChipHover
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.clearTranscript()
-              }
-            }
-
-            // Dismiss chip
-            Rectangle {
-              height: 20
-              width: 20
-              radius: 10
-              color: closeChipHover.containsMouse ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.06)
-              Text {
-                anchors.centerIn: parent
-                text: "✕"
-                textFormat: Text.PlainText
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                color: root.surfaceText
-              }
-              MouseArea {
-                id: closeChipHover
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.showTranscriptCard = false
-              }
-            }
-          }
-
-          // Scrollable conversation history
-          Flickable {
-            id: transcriptFlick
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            contentWidth: width
-            contentHeight: transcriptCol.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-
-            ScrollBar.vertical: ScrollBar {
-              policy: transcriptFlick.contentHeight > transcriptFlick.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
-            }
-
-            onContentYChanged: {
-              if (root._programmaticScroll) return
-              var dist = (contentHeight - height) - contentY
-              if (dist > 28 && contentHeight > height) {
-                root.transcriptPinned = false
-              } else if (dist <= 12) {
-                root.transcriptPinned = true
-              }
-            }
-            onContentHeightChanged: {
-              if (root.transcriptPinned) {
-                Qt.callLater(root.scrollTranscriptToBottom)
-              }
-            }
-            onHeightChanged: {
-              if (root.transcriptPinned) {
-                Qt.callLater(root.scrollTranscriptToBottom)
-              }
+            ApsaraSiriCore {
+              anchors.verticalCenter: parent.verticalCenter
+              active: root.opened
+              connected: root.voiceConnected
+              listening: root.voiceListening
+              speaking: root.voiceSpeaking
+              thinking: root.thinkingActive || root.automationRunning
+              muted: root.micMuted
+              audioLevel: root.audioLevel
+              coreSize: 52
+              onClicked: root.toggleVoice()
             }
 
             Column {
-              id: transcriptCol
-              width: transcriptFlick.width
-              spacing: Commons.Style.space(6)
-
-              Repeater {
-                model: transcriptModel
-                delegate: Row {
-                  id: turnRow
-                  required property string role
-                  required property string badge
-                  required property string entryText
-                  required property bool streaming
-                  width: transcriptCol.width
-                  spacing: Commons.Style.space(8)
-
-                  Rectangle {
-                    visible: turnRow.badge !== ""
-                    width: turnBadgeLbl.implicitWidth + 10
-                    height: 17
-                    radius: 8
-                    anchors.top: parent.top
-                    anchors.topMargin: 2
-                    color: turnRow.role === "user"
-                      ? Qt.rgba(148 / 255, 163 / 255, 184 / 255, 0.22)
-                      : turnRow.role === "thought"
-                        ? Qt.rgba(250 / 255, 204 / 255, 21 / 255, 0.22)
-                        : turnRow.role === "error"
-                          ? Qt.rgba(239 / 255, 68 / 255, 68 / 255, 0.25)
-                          : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
-                    Text {
-                      id: turnBadgeLbl
-                      anchors.centerIn: parent
-                      text: turnRow.badge
-                      textFormat: Text.PlainText
-                      font.family: Commons.Style.font.family
-                      font.pixelSize: 9
-                      font.bold: true
-                      color: turnRow.role === "user"
-                        ? Commons.Color.muted
-                        : turnRow.role === "thought"
-                          ? "#fde047"
-                          : (turnRow.role === "error" ? "#fca5a5" : Commons.Color.accent)
-                    }
-                  }
-
-                  Text {
-                    width: Math.max(40, transcriptCol.width - (turnRow.badge !== "" ? (turnBadgeLbl.implicitWidth + 24) : 4))
-                    text: turnRow.streaming ? (turnRow.entryText + " ▋") : turnRow.entryText
-                    textFormat: Text.PlainText
-                    font.family: Commons.Style.font.family
-                    font.pixelSize: Commons.Style.font.bodySmall
-                    font.italic: turnRow.role === "thought"
-                    color: turnRow.role === "user"
-                      ? Commons.Color.muted
-                      : turnRow.role === "thought"
-                        ? "#fef08a"
-                        : root.surfaceText
-                    wrapMode: Text.WordWrap
-                  }
-                }
-              }
-            }
-          }
-
-          Connections {
-            target: root
-            function onTranscriptUpdated() {
-              if (root.transcriptPinned) {
-                var maxY = Math.max(0, transcriptFlick.contentHeight - transcriptFlick.height)
-                root._programmaticScroll = true
-                transcriptFlick.contentY = maxY
-                root._programmaticScroll = false
-              }
-            }
-          }
-        }
-        }
-      }
-
-      // 3. Inline Text / Manual PTT Bar (Lazy-loaded)
-      Loader {
-        id: textBarLoader
-        active: root.showTextBar || root.vadMode === "manual"
-        visible: active
-        anchors.right: parent.right
-        sourceComponent: textBarComponent
-      }
-
-      Component {
-        id: textBarComponent
-        Rectangle {
-          width: Commons.Style.space(420)
-          height: Commons.Style.space(40)
-          implicitWidth: Commons.Style.space(420)
-          implicitHeight: Commons.Style.space(40)
-          radius: 20
-        color: root.surfaceBg
-        border.width: 1
-        border.color: root.surfaceBorder
-
-        RowLayout {
-          anchors.fill: parent
-          anchors.leftMargin: Commons.Style.space(8)
-          anchors.rightMargin: Commons.Style.space(6)
-          spacing: Commons.Style.space(6)
-
-          Rectangle {
-            visible: root.vadMode === "manual" && root.voiceConnected
-            width: Commons.Style.space(74)
-            height: Commons.Style.space(28)
-            radius: 14
-            color: root.pttPressed ? Commons.Color.accent : Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
-            Text {
-              anchors.centerIn: parent
-              text: root.pttPressed ? "Live..." : "Hold PTT"
-              textFormat: Text.PlainText
-              font.family: Commons.Style.font.family
-              font.pixelSize: Commons.Style.font.bodySmall
-              font.bold: true
-              color: root.pttPressed ? Commons.Color.background : Commons.Color.accent
-            }
-            MouseArea {
-              anchors.fill: parent
-              onPressed: { root.pttPressed = true; root.sendCtl({ cmd: "ptt_start" }) }
-              onReleased: { root.pttPressed = false; root.sendCtl({ cmd: "ptt_end" }) }
-            }
-          }
-
-          TextField {
-            id: chatInputField
-            Layout.fillWidth: true
-            placeholderText: root.voiceConnected ? "Message Live session..." : "Ask Gemini 4 directly..."
-            color: root.surfaceText
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.bodySmall
-            background: Item {}
-            onAccepted: sendChatBtn.send()
-          }
-
-          Rectangle {
-            id: sendChatBtn
-            width: Commons.Style.space(52)
-            height: Commons.Style.space(28)
-            radius: 14
-            color: Commons.Color.accent
-            function send() {
-              var t = chatInputField.text.trim()
-              if (!t) return
-              chatInputField.text = ""
-              root.sendCtl({ cmd: "send_text", model: root.selectedAgentModel, text: t })
-            }
-            Text {
-              anchors.centerIn: parent
-              text: "Send"
-              textFormat: Text.PlainText
-              font.family: Commons.Style.font.family
-              font.pixelSize: Commons.Style.font.bodySmall
-              font.bold: true
-              color: Commons.Color.background
-            }
-            MouseArea {
-              anchors.fill: parent
-              cursorShape: Qt.PointingHandCursor
-              onClicked: sendChatBtn.send()
-            }
-          }
-        }
-        }
-      }
-
-      // 4. Main Compact Floating Siri-Robot Pill
-      Rectangle {
-        id: mainPill
-        anchors.right: parent.right
-        width: pillRow.implicitWidth + Commons.Style.space(24)
-        height: Commons.Style.space(72)
-        radius: height / 2
-        color: root.surfaceBg
-        border.width: 1
-        border.color: root.voiceConnected ? Commons.Color.accent : root.surfaceBorder
-
-        Row {
-          id: pillRow
-          anchors.centerIn: parent
-          spacing: Commons.Style.space(10)
-
-          ApsaraSiriCore {
-            anchors.verticalCenter: parent.verticalCenter
-            active: root.opened
-            connected: root.voiceConnected
-            listening: root.voiceListening
-            speaking: root.voiceSpeaking
-            thinking: root.thinkingActive || root.runningAgentCount > 0
-            muted: root.micMuted
-            audioLevel: root.audioLevel
-            coreSize: 52
-            onClicked: root.toggleVoice()
-          }
-
-          Column {
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: 2
-            Text {
-              text: root.backendOnline ? root.statusText : "Backend Offline"
-              textFormat: Text.PlainText
-              font.family: Commons.Style.font.family
-              font.pixelSize: Commons.Style.font.body
-              font.bold: true
-              color: root.surfaceText
-            }
-            Row {
-              spacing: 6
-              Rectangle {
-                height: 16
-                width: modelChipLbl.implicitWidth + 10
-                radius: 8
-                color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
-                Text {
-                  id: modelChipLbl
-                  anchors.centerIn: parent
-                  text: (root.voiceConnected ? root.activeModel : root.configuredModel)
-                          .replace("gemini-", "")
-                          .replace("-flash-live-preview", "") +
-                        (root.screenSharing && root.proactiveVideo ? " · Vision" : "") +
-                        (root.runningAgentCount > 0 ? " · " + root.runningAgentCount + " agt" : "")
-                  textFormat: Text.PlainText
-                  font.family: Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.caption
-                  font.bold: true
-                  color: Commons.Color.accent
-                }
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: {
-                    if (transcriptModel.count > 0) {
-                      root.showTranscriptCard = !root.showTranscriptCard
-                      if (root.showTranscriptCard && root.transcriptPinned) Qt.callLater(root.scrollTranscriptToBottom)
-                    }
-                  }
-                }
-              }
-              Rectangle {
-                visible: !root.backendOnline
-                height: 16
-                width: startBkLbl.implicitWidth + 10
-                radius: 8
-                color: "#22d3ee"
-                Text {
-                  id: startBkLbl
-                  anchors.centerIn: parent
-                  text: "Start"
-                  textFormat: Text.PlainText
-                  font.family: Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.caption
-                  font.bold: true
-                  color: "#082f49"
-                }
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: {
-                    if (!backendStartProc.running) backendStartProc.running = true
-                  }
-                }
-              }
-            }
-          }
-
-          // Quick Pill Action Icon Buttons
-          Repeater {
-            model: [
-              { id: "mute", glyph: root.micMuted ? "󰍭" : "󰍬", active: root.micMuted },
-              { id: "screen", glyph: "󰍹", active: root.screenSharing },
-              { id: "text", glyph: "󰍡", active: root.showTextBar },
-              { id: "drawer", glyph: "󰙵", active: root.showDrawer },
-              { id: "close", glyph: "󰅖", active: false }
-            ]
-            delegate: Rectangle {
               anchors.verticalCenter: parent.verticalCenter
-              width: Commons.Style.space(32)
-              height: Commons.Style.space(32)
-              radius: 16
-              color: modelData.active
-                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
-                : (btnMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.1) : "transparent")
+              spacing: 2
               Text {
-                anchors.centerIn: parent
-                text: modelData.glyph
+                text: !root.backendOnline
+                  ? "Backend Offline"
+                  : root.automationRunning
+                    ? ("Acting" + (cuStepsModel.count > 0 ? " (" + cuStepsModel.count + ")" : "..."))
+                    : root.statusText
                 textFormat: Text.PlainText
                 font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.title
-                color: modelData.active ? Commons.Color.accent : root.surfaceText
+                font.pixelSize: Commons.Style.font.body
+                font.bold: true
+                color: root.surfaceText
               }
-              MouseArea {
-                id: btnMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                  if (modelData.id === "mute") {
-                    root.sendCtl({ cmd: "set_muted", muted: !root.micMuted })
-                  } else if (modelData.id === "screen") {
-                    root.sendCtl({ cmd: "toggle_screen", enabled: !root.screenSharing })
-                  } else if (modelData.id === "text") {
-                    root.showTextBar = !root.showTextBar
-                  } else if (modelData.id === "drawer") {
-                    root.showDrawer = !root.showDrawer
-                  } else if (modelData.id === "close") {
-                    if (root.voiceConnected || root.voiceConnecting) root.sendCtl({ cmd: "stop_voice" })
-                    root.dismiss()
+              Row {
+                spacing: 6
+                Rectangle {
+                  height: 16
+                  width: modelChipLbl.implicitWidth + 10
+                  radius: 8
+                  color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.18)
+                  Text {
+                    id: modelChipLbl
+                    anchors.centerIn: parent
+                    text: (root.voiceConnected ? root.activeModel : root.configuredModel)
+                            .replace("gemini-", "")
+                            .replace("-flash-live-preview", "") +
+                          " · " + root.cuModel.replace("gemini-", "")
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.accent
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      if (transcriptModel.count > 0) {
+                        root.showTranscriptCard = !root.showTranscriptCard
+                      } else {
+                        root.showAutomationCard = !root.showAutomationCard
+                      }
+                    }
+                  }
+                }
+                Rectangle {
+                  visible: !root.backendOnline
+                  height: 16
+                  width: startBkLbl.implicitWidth + 10
+                  radius: 8
+                  color: "#22d3ee"
+                  Text {
+                    id: startBkLbl
+                    anchors.centerIn: parent
+                    text: "Start"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: "#082f49"
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                      if (!backendStartProc.running) backendStartProc.running = true
+                    }
+                  }
+                }
+              }
+            }
+
+            // Automation-Only Quick Pill Buttons
+            Repeater {
+              model: [
+                { id: "mute", glyph: root.micMuted ? "󰍭" : "󰍬", active: root.micMuted },
+                { id: "auto", glyph: "󰚩", active: root.showAutomationCard || root.automationRunning },
+                { id: "text", glyph: "󰍡", active: root.showTextBar },
+                { id: "drawer", glyph: "󰙵", active: root.showDrawer },
+                { id: "close", glyph: "󰅖", active: false }
+              ]
+              delegate: Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Commons.Style.space(32)
+                height: Commons.Style.space(32)
+                radius: 16
+                color: modelData.active
+                  ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22)
+                  : (btnMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.1) : "transparent")
+                Text {
+                  anchors.centerIn: parent
+                  text: modelData.glyph
+                  textFormat: Text.PlainText
+                  font.family: Commons.Style.font.family
+                  font.pixelSize: Commons.Style.font.title
+                  color: modelData.active ? Commons.Color.accent : root.surfaceText
+                }
+                MouseArea {
+                  id: btnMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: {
+                    if (modelData.id === "mute") {
+                      root.sendCtl({ cmd: "set_muted", muted: !root.micMuted })
+                    } else if (modelData.id === "auto") {
+                      root.showAutomationCard = !root.showAutomationCard
+                    } else if (modelData.id === "text") {
+                      root.showTextBar = !root.showTextBar
+                    } else if (modelData.id === "drawer") {
+                      root.showDrawer = !root.showDrawer
+                    } else if (modelData.id === "close") {
+                      if (root.voiceConnected || root.voiceConnecting) root.sendCtl({ cmd: "stop_voice" })
+                      root.dismiss()
+                    }
                   }
                 }
               }
@@ -1901,7 +1868,6 @@ Item {
           }
         }
       }
-    }
     }
   }
 }

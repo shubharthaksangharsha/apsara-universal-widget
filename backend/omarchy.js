@@ -260,7 +260,7 @@ async function pasteClipboardLinux() {
   if (isWayland()) {
     if (commandExists('hyprctl')) {
       try {
-        await execFileAsync('hyprctl', ['dispatch', 'sendshortcut', 'CTRL,V,'], { timeout: 4000 });
+        await execFileAsync('hyprctl', ['eval', 'return hl.dispatch(hl.dsp.send_shortcut({ mods = "CTRL", key = "V" }))'], { timeout: 4000 });
         return { method: 'hyprctl-sendshortcut' };
       } catch {
         // Fallback to wtype/ydotool
@@ -292,12 +292,24 @@ async function computerUseLinux(action, x, y, text, key, direction, amount = 100
   const hasHyprctl = Boolean(commandExists('hyprctl'));
 
   const moveTo = async (tx, ty) => {
+    const gx = Math.round(tx);
+    const gy = Math.round(ty);
     if (hasHyprctl) {
-      await execFileAsync('hyprctl', ['dispatch', 'movecursor', String(Math.round(tx)), String(Math.round(ty))], { timeout: 3000 });
-      return 'hyprctl';
+      try {
+        const { stdout } = await execFileAsync(
+          'hyprctl',
+          ['eval', `return hl.dispatch(hl.dsp.cursor.move({ x = ${gx}, y = ${gy} }))`],
+          { timeout: 3000 }
+        );
+        if (/^ok\b/i.test(String(stdout || '').trim())) {
+          return 'hyprctl-eval';
+        }
+      } catch {
+        // Fall through to ydotool fallback
+      }
     }
     if (hasYdotool) {
-      await execFileAsync('ydotool', ['mousemove', '--absolute', '-x', String(Math.round(tx)), '-y', String(Math.round(ty))], { timeout: 3000 });
+      await execFileAsync('ydotool', ['mousemove', '--absolute', '-x', String(gx), '-y', String(gy)], { timeout: 3000 });
       return 'ydotool';
     }
     throw new Error('Wayland cursor move requires hyprctl or ydotool');
@@ -310,6 +322,7 @@ async function computerUseLinux(action, x, y, text, key, direction, amount = 100
 
   if (action === 'click' || action === 'double_click' || action === 'right_click') {
     await moveTo(x, y);
+    await new Promise((r) => setTimeout(r, 55));
     if (!hasYdotool) {
       throw new Error('Wayland mouse clicking requires ydotool (run `omarchy pkg add ydotool` and enable ydotoold)');
     }
