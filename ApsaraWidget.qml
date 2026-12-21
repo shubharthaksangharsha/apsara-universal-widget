@@ -52,6 +52,16 @@ Item {
   property string wakewordReason: ""
   property string wakewordSound: "play.wav"
   property real wakewordThreshold: 0.65
+  property string wakewordMicLabel: ""
+  property string wakewordSpeakerLabel: ""
+  property string audioMicName: ""
+  property string audioMicLabel: ""
+  property string audioSpeakerName: ""
+  property string audioSpeakerLabel: ""
+  property string voiceMicLabel: ""
+  property bool aecActive: false
+  property var audioSources: []
+  property var audioSinks: []
   property var wakewordSounds: [
     { id: "play.wav", label: "Steam: play.wav" },
     { id: "chime_play.wav", label: "Chime: chime_play.wav" }
@@ -463,7 +473,19 @@ Item {
           root.wakewordRunning = Boolean(msg.wakeword.status.running)
           root.wakewordPaused = Boolean(msg.wakeword.status.paused)
           root.wakewordReason = String(msg.wakeword.status.reason || "")
+          if (msg.wakeword.status.micLabel !== undefined) root.wakewordMicLabel = String(msg.wakeword.status.micLabel || "")
+          if (msg.wakeword.status.speakerLabel !== undefined) root.wakewordSpeakerLabel = String(msg.wakeword.status.speakerLabel || "")
         }
+      }
+      if (msg.audio) {
+        root.audioMicName = String(msg.audio.defaultSource || "")
+        root.audioMicLabel = String(msg.audio.defaultSourceLabel || "")
+        root.audioSpeakerName = String(msg.audio.defaultSink || "")
+        root.audioSpeakerLabel = String(msg.audio.defaultSinkLabel || "")
+        root.voiceMicLabel = String(msg.audio.voiceMicLabel || "")
+        root.aecActive = Boolean(msg.audio.aecActive)
+        if (msg.audio.sources) root.audioSources = msg.audio.sources
+        if (msg.audio.sinks) root.audioSinks = msg.audio.sinks
       }
     } else if (ev === "voice_state") {
       root.voiceConnected = Boolean(msg.connected)
@@ -529,7 +551,18 @@ Item {
         root.wakewordRunning = Boolean(msg.status.running)
         root.wakewordPaused = Boolean(msg.status.paused)
         root.wakewordReason = String(msg.status.reason || "")
+        if (msg.status.micLabel !== undefined) root.wakewordMicLabel = String(msg.status.micLabel || "")
+        if (msg.status.speakerLabel !== undefined) root.wakewordSpeakerLabel = String(msg.status.speakerLabel || "")
       }
+    } else if (ev === "audio_state" && msg.audio) {
+      root.audioMicName = String(msg.audio.defaultSource || "")
+      root.audioMicLabel = String(msg.audio.defaultSourceLabel || "")
+      root.audioSpeakerName = String(msg.audio.defaultSink || "")
+      root.audioSpeakerLabel = String(msg.audio.defaultSinkLabel || "")
+      root.voiceMicLabel = String(msg.audio.voiceMicLabel || "")
+      root.aecActive = Boolean(msg.audio.aecActive)
+      if (msg.audio.sources) root.audioSources = msg.audio.sources
+      if (msg.audio.sinks) root.audioSinks = msg.audio.sinks
     } else if (ev === "close_widget") {
       root.showTranscriptCard = false
       root.transcriptExpanded = false
@@ -1030,6 +1063,211 @@ Item {
                           var nextVal = !root.wakewordGreeting
                           root.wakewordGreeting = nextVal
                           root.sendCtl({ cmd: "set_wakeword", config: { wakeGreeting: nextVal } })
+                        }
+                      }
+                    }
+                  }
+
+                  RowLayout {
+                    width: parent.width
+                    spacing: Commons.Style.space(6)
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: Commons.Style.space(24)
+                      radius: Math.max(4, root.panelRadius - 4)
+                      color: Qt.rgba(1, 1, 1, 0.05)
+                      border.width: 1
+                      border.color: root.surfaceBorder
+                      Text {
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                        text: "Sound: " + root.wakewordSound
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
+                        color: root.surfaceText
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          var list = root.wakewordSounds || []
+                          if (list.length === 0) return
+                          var idx = 0
+                          for (var i = 0; i < list.length; i++) {
+                            if (list[i].id === root.wakewordSound) {
+                              idx = (i + 1) % list.length
+                              break
+                            }
+                          }
+                          var nextSnd = list[idx].id
+                          root.wakewordSound = nextSnd
+                          root.sendCtl({ cmd: "set_wakeword", config: { sound: nextSnd } })
+                          root.sendCtl({ cmd: "preview_wakeword_sound", sound: nextSnd })
+                        }
+                      }
+                    }
+                    Rectangle {
+                      width: Commons.Style.space(66)
+                      height: Commons.Style.space(24)
+                      radius: Math.max(4, root.panelRadius - 4)
+                      color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.16)
+                      Text {
+                        anchors.centerIn: parent
+                        text: "Test 󰕾"
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
+                        color: Commons.Color.accent
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.sendCtl({ cmd: "preview_wakeword_sound", sound: root.wakewordSound })
+                      }
+                    }
+                  }
+
+                  Text {
+                    text: "AUDIO DEVICES (MIC & SPEAKER)"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  Rectangle {
+                    width: parent.width
+                    implicitHeight: audioSummaryCol.implicitHeight + Commons.Style.space(12)
+                    height: implicitHeight
+                    radius: Math.max(4, root.panelRadius - 4)
+                    color: Qt.rgba(1, 1, 1, 0.04)
+                    border.width: 1
+                    border.color: root.surfaceBorder
+                    Column {
+                      id: audioSummaryCol
+                      anchors.fill: parent
+                      anchors.margins: Commons.Style.space(6)
+                      spacing: 3
+                      Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: "Wake Mic: " + (root.wakewordMicLabel !== "" ? root.wakewordMicLabel : (root.audioMicLabel !== "" ? root.audioMicLabel : "Detecting..."))
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
+                        color: root.wakewordRunning && !root.wakewordPaused ? Commons.Color.accent : root.surfaceText
+                      }
+                      Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: "Voice Mic: " + (root.voiceMicLabel !== "" ? root.voiceMicLabel : (root.audioMicLabel !== "" ? root.audioMicLabel : "Detecting...")) + (root.micMuted ? " (Muted)" : "")
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
+                        color: root.voiceConnected ? Commons.Color.accent : Commons.Color.muted
+                      }
+                      Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: "Speaker: " + (root.audioSpeakerLabel !== "" ? root.audioSpeakerLabel : (root.wakewordSpeakerLabel !== "" ? root.wakewordSpeakerLabel : "Detecting..."))
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
+                        color: root.surfaceText
+                      }
+                    }
+                  }
+
+                  Text {
+                    visible: root.audioSources.length > 0
+                    text: "INPUT MIC"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: 10
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  Flow {
+                    visible: root.audioSources.length > 0
+                    width: parent.width
+                    spacing: Commons.Style.space(5)
+                    Repeater {
+                      model: root.audioSources
+                      delegate: Rectangle {
+                        width: Math.min(parent.width, micLbl.implicitWidth + Commons.Style.space(12))
+                        height: Commons.Style.space(22)
+                        radius: Math.max(4, root.panelRadius - 5)
+                        color: modelData.active ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.05)
+                        border.width: 1
+                        border.color: modelData.active ? Commons.Color.accent : root.surfaceBorder
+                        Text {
+                          id: micLbl
+                          anchors.fill: parent
+                          anchors.leftMargin: 6
+                          anchors.rightMargin: 6
+                          verticalAlignment: Text.AlignVCenter
+                          elide: Text.ElideRight
+                          text: modelData.label
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.caption
+                          color: root.surfaceText
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: root.sendCtl({ cmd: "set_audio_source", name: modelData.name })
+                        }
+                      }
+                    }
+                  }
+
+                  Text {
+                    visible: root.audioSinks.length > 0
+                    text: "OUTPUT SPEAKER"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: 10
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  Flow {
+                    visible: root.audioSinks.length > 0
+                    width: parent.width
+                    spacing: Commons.Style.space(5)
+                    Repeater {
+                      model: root.audioSinks
+                      delegate: Rectangle {
+                        width: Math.min(parent.width, spkLbl.implicitWidth + Commons.Style.space(12))
+                        height: Commons.Style.space(22)
+                        radius: Math.max(4, root.panelRadius - 5)
+                        color: modelData.active ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.05)
+                        border.width: 1
+                        border.color: modelData.active ? Commons.Color.accent : root.surfaceBorder
+                        Text {
+                          id: spkLbl
+                          anchors.fill: parent
+                          anchors.leftMargin: 6
+                          anchors.rightMargin: 6
+                          verticalAlignment: Text.AlignVCenter
+                          elide: Text.ElideRight
+                          text: modelData.label
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.caption
+                          color: root.surfaceText
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: root.sendCtl({ cmd: "set_audio_sink", name: modelData.name })
                         }
                       }
                     }

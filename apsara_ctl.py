@@ -300,6 +300,9 @@ class ApsaraDaemon:
         self.interaction_in_progress = False
         self._cu_sig: tuple = ()
         self._wake_sig: tuple = ()
+        self._audio_sig: tuple = ()
+        self.active_voice_source: str = ""
+        self.active_voice_sink: str = ""
         self._mon_cache_ts = 0.0
         self._mon_cache_name: str | None = None
         self._mon_cache_scale: str | None = None
@@ -346,6 +349,103 @@ class ApsaraDaemon:
         except Exception:
             return ""
 
+    def _pactl_json(self, args: list[str], timeout: float = 1.0):
+        if not shutil.which("pactl"):
+            return None
+        try:
+            out = subprocess.check_output(
+                ["pactl", "--format=json", *args],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+            return json.loads(out)
+        except Exception:
+            return None
+
+    def _query_audio_state(self) -> dict:
+        info = self._pactl_json(["info"]) or {}
+        def_src = str(info.get("default_source_name") or "").strip()
+        def_sink = str(info.get("default_sink_name") or "").strip()
+        if "apsara_aec" in def_src and self.active_voice_source:
+            def_src = self.active_voice_source
+        if "apsara_aec" in def_sink and self.active_voice_sink:
+            def_sink = self.active_voice_sink
+
+        raw_sources = self._pactl_json(["list", "sources"]) or []
+        raw_sinks = self._pactl_json(["list", "sinks"]) or []
+
+        sources: list[dict] = []
+        src_labels: dict[str, str] = {}
+        for s in raw_sources:
+            if not isinstance(s, dict):
+                continue
+            name = str(s.get("name") or "")
+            if not name:
+                continue
+            desc = str(s.get("description") or name)
+            src_labels[name] = desc
+            if name.endswith(".monitor") or "apsara_aec" in name:
+                continue
+            sources.append({
+                "name": name,
+                "label": desc,
+                "active": name == def_src,
+            })
+
+        sinks: list[dict] = []
+        sink_labels: dict[str, str] = {}
+        for s in raw_sinks:
+            if not isinstance(s, dict):
+                continue
+            name = str(s.get("name") or "")
+            if not name:
+                continue
+            desc = str(s.get("description") or name)
+            sink_labels[name] = desc
+            if "apsara_aec" in name:
+                continue
+            sinks.append({
+                "name": name,
+                "label": desc,
+                "active": name == def_sink,
+            })
+
+        def_src_label = src_labels.get(def_src) or (sources[0]["label"] if sources else (def_src or "Default Mic"))
+        def_sink_label = sink_labels.get(def_sink) or (sinks[0]["label"] if sinks else (def_sink or "Default Speaker"))
+
+        active_src = self.active_voice_source or def_src
+        if active_src == "ngrok_remote_mic":
+            voice_mic_label = "Phone Remote Mic (ngrok)"
+        elif self.aec_module_id and self.voice_active:
+            voice_mic_label = f"{src_labels.get(active_src) or def_src_label} (WebRTC AEC)"
+        else:
+            voice_mic_label = src_labels.get(active_src) or def_src_label
+
+        return {
+            "defaultSource": def_src,
+            "defaultSourceLabel": def_src_label,
+            "defaultSink": def_sink,
+            "defaultSinkLabel": def_sink_label,
+            "voiceMicLabel": voice_mic_label,
+            "aecActive": bool(self.aec_module_id and self.voice_active),
+            "sources": sources,
+            "sinks": sinks,
+        }
+
+    @staticmethod
+    def _audio_signature(aud: dict | None) -> tuple:
+        if not isinstance(aud, dict):
+            return ()
+        return (
+            aud.get("defaultSource") or "",
+            aud.get("defaultSink") or "",
+            aud.get("voiceMicLabel") or "",
+            bool(aud.get("aecActive")),
+            tuple((s.get("name"), bool(s.get("active"))) for s in (aud.get("sources") or [])),
+            tuple((s.get("name"), bool(s.get("active"))) for s in (aud.get("sinks") or [])),
+        )
+
     def _unload_stale_aec_modules(self) -> None:
         try:
             mods = subprocess.check_output(
@@ -369,6 +469,10 @@ class ApsaraDaemon:
         self._unload_stale_aec_modules()
         def_src = self._default_pulse_node("source")
         def_sink = self._default_pulse_node("sink")
+        if def_src and "apsara_aec" not in def_src:
+            self.active_voice_source = def_src
+        if def_sink and "apsara_aec" not in def_sink:
+            self.active_voice_sink = def_sink
         # Remote phone/browser virtual mic already applies hardware WebRTC AEC/NS on the sender device.
         if def_src == "ngrok_remote_mic":
             self.aec_module_id = None
@@ -615,6 +719,8 @@ class ApsaraDaemon:
             self.rec_proc = None
 
         self._set_voice_active_flag(False)
+        self.active_voice_source = ""
+        self.active_voice_sink = ""
         if was_active:
             emit({
                 "event": "voice_state",
@@ -642,6 +748,10 @@ class ApsaraDaemon:
             self._stop_playback()
             with self.aec_lock:
                 self._cleanup_aec()
+            if self.ui_open:
+                aud = self._query_audio_state()
+                self._audio_sig = self._audio_signature(aud)
+                emit({"event": "audio_state", "audio": aud})
 
         if sync:
             _teardown()
@@ -799,6 +909,11 @@ class ApsaraDaemon:
                 self._cleanup_aec()
                 return
 
+        if self.ui_open:
+            aud = self._query_audio_state()
+            self._audio_sig = self._audio_signature(aud)
+            emit({"event": "audio_state", "audio": aud})
+
         cmd = [
             "parecord",
             "--format=s16le",
@@ -913,8 +1028,10 @@ class ApsaraDaemon:
             automation_state = auto_res.get("automation") or {}
             wakeword_cfg = wakeword if wakeword.get("success") else None
 
+        audio_state = self._query_audio_state()
         self._cu_sig = self._cu_signature(automation_state)
         self._wake_sig = self._wakeword_signature(wakeword_cfg)
+        self._audio_sig = self._audio_signature(audio_state)
         emit({
             "event": "snapshot",
             "backendOnline": health.get("status") == "ok",
@@ -922,6 +1039,7 @@ class ApsaraDaemon:
             "live": live_cfg,
             "automation": automation_state,
             "wakeword": wakeword_cfg,
+            "audio": audio_state,
         })
 
     @staticmethod
@@ -937,6 +1055,8 @@ class ApsaraDaemon:
             bool(st.get("running")),
             bool(st.get("paused")),
             st.get("reason") or "",
+            st.get("micName") or "",
+            st.get("speakerName") or "",
         )
 
     def handle_command(self, msg: dict) -> None:
@@ -1064,6 +1184,32 @@ class ApsaraDaemon:
         elif cmd == "preview_wakeword_sound":
             sound = msg.get("sound")
             self._spawn(lambda: http_json("POST", "/api/wakeword/preview", {"sound": sound} if sound else {}))
+        elif cmd == "set_audio_source":
+            src = str(msg.get("name") or "").strip()
+            if src and shutil.which("pactl"):
+                def _set_src():
+                    subprocess.run(["pactl", "set-default-source", src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+                    aud = self._query_audio_state()
+                    self._audio_sig = self._audio_signature(aud)
+                    emit({"event": "audio_state", "audio": aud})
+                    ww = http_json("GET", "/api/wakeword", timeout=2.0)
+                    if ww.get("success"):
+                        self._wake_sig = self._wakeword_signature(ww)
+                        emit({"event": "wakeword_config", "config": ww.get("config"), "sounds": ww.get("sounds"), "status": ww.get("status")})
+                self._spawn(_set_src)
+        elif cmd == "set_audio_sink":
+            snk = str(msg.get("name") or "").strip()
+            if snk and shutil.which("pactl"):
+                def _set_sink():
+                    subprocess.run(["pactl", "set-default-sink", snk], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+                    aud = self._query_audio_state()
+                    self._audio_sig = self._audio_signature(aud)
+                    emit({"event": "audio_state", "audio": aud})
+                    ww = http_json("GET", "/api/wakeword", timeout=2.0)
+                    if ww.get("success"):
+                        self._wake_sig = self._wakeword_signature(ww)
+                        emit({"event": "wakeword_config", "config": ww.get("config"), "sounds": ww.get("sounds"), "status": ww.get("status")})
+                self._spawn(_set_sink)
         elif cmd == "refresh_state":
             self._spawn(self.refresh_snapshot)
 
@@ -1106,6 +1252,11 @@ class ApsaraDaemon:
                                     "sounds": ww.get("sounds"),
                                     "status": ww.get("status"),
                                 })
+                        aud = self._query_audio_state()
+                        asig = self._audio_signature(aud)
+                        if asig != self._audio_sig:
+                            self._audio_sig = asig
+                            emit({"event": "audio_state", "audio": aud})
                 else:
                     offline_streak = min(offline_streak + 1, 5)
                     cu_running = False

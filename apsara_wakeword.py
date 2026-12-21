@@ -349,6 +349,51 @@ def trigger_widget_open(auto_start_voice: bool = True, wake_greeting: bool = Tru
     threading.Thread(target=_run_and_log, daemon=True).start()
 
 
+def _pactl_json(args: list[str], timeout: float = 0.8):
+    if not shutil.which("pactl"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["pactl", "--format=json", *args],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def detect_audio_devices() -> dict[str, str]:
+    info = _pactl_json(["info"]) or {}
+    def_src = str(info.get("default_source_name") or "").strip()
+    def_sink = str(info.get("default_sink_name") or "").strip()
+    pinned_src = os.environ.get("APSARA_WAKEWORD_SOURCE", "").strip()
+    target_src = pinned_src or def_src
+
+    mic_label = target_src or "Default PipeWire Mic"
+    spk_label = def_sink or "Default PipeWire Speaker"
+
+    sources = _pactl_json(["list", "sources"]) or []
+    for s in sources:
+        if isinstance(s, dict) and s.get("name") == target_src:
+            mic_label = str(s.get("description") or target_src)
+            break
+
+    sinks = _pactl_json(["list", "sinks"]) or []
+    for s in sinks:
+        if isinstance(s, dict) and s.get("name") == def_sink:
+            spk_label = str(s.get("description") or def_sink)
+            break
+
+    return {
+        "micName": target_src,
+        "micLabel": mic_label,
+        "speakerName": def_sink,
+        "speakerLabel": spk_label,
+    }
+
+
 def start_parecord(hop_samples: int) -> subprocess.Popen | None:
     parecord = shutil.which("parecord")
     if not parecord:
@@ -362,6 +407,9 @@ def start_parecord(hop_samples: int) -> subprocess.Popen | None:
         "--latency-msec=40",
         "--stream-name=Apsara Wake Word",
     ]
+    pinned_src = os.environ.get("APSARA_WAKEWORD_SOURCE", "").strip()
+    if pinned_src:
+        cmd.extend(["--device", pinned_src])
     return subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -571,6 +619,15 @@ def run_daemon(cpu: bool = False) -> int:
 
     rec_proc: subprocess.Popen | None = None
     last_status_write = 0.0
+    audio_info = detect_audio_devices()
+    last_audio_probe = time.monotonic()
+
+    def refresh_audio_devices(force: bool = False) -> None:
+        nonlocal audio_info, last_audio_probe
+        now_t = time.monotonic()
+        if force or (now_t - last_audio_probe >= 4.0):
+            last_audio_probe = now_t
+            audio_info = detect_audio_devices()
 
     def stop_rec() -> None:
         nonlocal rec_proc
@@ -586,6 +643,7 @@ def run_daemon(cpu: bool = False) -> int:
             rec_proc = None
 
     def status(reason: str, paused: bool) -> None:
+        refresh_audio_devices()
         st = det.gate.stats
         write_status(
             running=True,
@@ -604,6 +662,10 @@ def run_daemon(cpu: bool = False) -> int:
             lastScore=round(det.last_score, 4),
             lastTriggerAt=last_trigger_at,
             lastTriggerScore=last_trigger_score,
+            micName=audio_info["micName"],
+            micLabel=audio_info["micLabel"],
+            speakerName=audio_info["speakerName"],
+            speakerLabel=audio_info["speakerLabel"],
         )
 
     if det.gate.vad is not None and det.gate.mode != "rms_only":
@@ -616,7 +678,7 @@ def run_daemon(cpu: bool = False) -> int:
         gate_desc = f"adaptive rms floor={cfg['minRmsFloor']} snr={cfg['snrRatio']} (silero not in use)"
     print(
         f"[apsara-wakeword] loaded {ckpt.name} + {kw_path.name} on {device} | gate={det.gate.mode} "
-        f"({gate_desc}) | "
+        f"({gate_desc}) | mic={audio_info['micLabel']} | speaker={audio_info['speakerLabel']} | "
         f"enabled={cfg['enabled']} sound={cfg['sound']} threshold={cfg['threshold']} patience={cfg['patience']} "
         f"cooldown={cfg['cooldown']} | rss={_rss_mb():.0f} MB"
         + (f" cuda_alloc={torch.cuda.memory_allocated() / 2**20:.1f} MiB" if device.type == "cuda" else ""),
@@ -655,6 +717,7 @@ def run_daemon(cpu: bool = False) -> int:
 
             if rec_proc is None or rec_proc.poll() is not None:
                 stop_rec()
+                refresh_audio_devices(force=True)
                 rec_proc = start_parecord(hop_samples)
                 if rec_proc is None or rec_proc.stdout is None:
                     status("parecord_missing", True)
