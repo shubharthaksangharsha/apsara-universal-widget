@@ -101,14 +101,21 @@ let serverLiveConfig = {
 };
 
 function normalizeSpeechSpeed(v) {
+  const allowed = ['0.75', '1.0', '1.25', '1.5', '1.75', '2.0'];
   const s = String(v || '1.0').replace(/x$/i, '').trim();
-  if (s === '0.8' || s === '1.0' || s === '1.2' || s === '1.4') return s;
+  if (allowed.includes(s)) return s;
   const n = Number(s);
   if (!Number.isFinite(n)) return '1.0';
-  if (n <= 0.9) return '0.8';
-  if (n >= 1.3) return '1.4';
-  if (n >= 1.1) return '1.2';
-  return '1.0';
+  let best = '1.0';
+  let bestDist = Infinity;
+  for (const cand of allowed) {
+    const d = Math.abs(Number(cand) - n);
+    if (d < bestDist) {
+      bestDist = d;
+      best = cand;
+    }
+  }
+  return best;
 }
 
 function clampDuckPct(v, fallback = 20) {

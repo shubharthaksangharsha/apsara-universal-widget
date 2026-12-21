@@ -48,6 +48,7 @@ Item {
 
   property real phaseTick: 0.0
   property real smoothedLevel: 0.0
+  readonly property real voiceBubble: Math.min(1.0, root.smoothedLevel * (root.speaking ? 1.35 : (root.listening && !root.muted ? 1.85 : 0.0)))
   readonly property bool shouldAnimate: root.active && (root.speaking || root.listening || root.thinking || root.connected || root.smoothedLevel > 0.01)
 
   implicitWidth: coreSize + 10
@@ -82,15 +83,15 @@ Item {
     }
   }
 
-  // Soft outer glow halo
+  // Soft outer glow halo (bubbles up with user voice input & Apsara speech)
   Rectangle {
     anchors.centerIn: parent
-    width: root.coreSize + 8
-    height: root.coreSize + 8
+    width: root.coreSize + 8 + root.voiceBubble * 14
+    height: root.coreSize + 8 + root.voiceBubble * 14
     radius: width / 2
     color: root.accent1
-    opacity: root.speaking ? (0.28 + root.smoothedLevel * 0.26) : (root.listening ? 0.22 : 0.10)
-    Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(160); easing.type: Easing.OutCubic } }
+    opacity: root.speaking ? (0.30 + root.voiceBubble * 0.40) : (root.listening && !root.muted ? (0.20 + root.voiceBubble * 0.45) : 0.10)
+    Behavior on opacity { NumberAnimation { duration: Commons.Style.duration(120); easing.type: Easing.OutCubic } }
   }
 
   // Spinning iridescent plasma ring
@@ -214,10 +215,10 @@ Item {
     border.color: root.connected ? Qt.rgba(root.accent1.r, root.accent1.g, root.accent1.b, 0.45) : Qt.rgba(1, 1, 1, 0.14)
     clip: true
 
-    scale: coreMouse.pressed ? 0.94 : (coreMouse.containsMouse ? 1.06 : 1.0)
-    Behavior on scale { NumberAnimation { duration: Commons.Style.duration(140); easing.type: Easing.OutCubic } }
+    scale: coreMouse.pressed ? 0.94 : ((coreMouse.containsMouse ? 1.05 : 1.0) + root.voiceBubble * 0.14)
+    Behavior on scale { NumberAnimation { duration: Commons.Style.duration(100); easing.type: Easing.OutCubic } }
 
-    // Rising Ki aura flames & lightning bolts inside the orb
+    // Rising Ki aura flames, voice-reactive bubbles & lightning bolts inside the orb
     Canvas {
       id: kiCanvas
       anchors.fill: parent
@@ -233,8 +234,8 @@ Item {
         var cx = w / 2
         var cy = h / 2
         var surge = root.speaking
-          ? (0.55 + root.smoothedLevel * 0.45)
-          : (root.thinking ? 0.65 : (root.listening ? (0.35 + root.smoothedLevel * 0.5) : 0.22))
+          ? (0.55 + root.voiceBubble * 0.45)
+          : (root.thinking ? 0.65 : (root.listening && !root.muted ? (0.28 + root.voiceBubble * 0.72) : 0.20))
 
         // Radial Ki glow
         var grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, w * 0.48)
@@ -242,29 +243,30 @@ Item {
         grad.addColorStop(0.28, String(root.accent1))
         grad.addColorStop(0.65, String(root.accent2))
         grad.addColorStop(1.0, "transparent")
-        ctx.globalAlpha = root.connected ? (0.38 + surge * 0.38) : 0.20
+        ctx.globalAlpha = root.connected ? (0.36 + surge * 0.42) : 0.20
         ctx.fillStyle = grad
         ctx.beginPath()
         ctx.arc(cx, cy, w * 0.48, 0, Math.PI * 2)
         ctx.fill()
 
-        // Rising Ki plasma wisps (3 vertical flames surging upward)
-        ctx.globalAlpha = root.connected ? (0.55 + surge * 0.35) : 0.22
-        for (var k = 0; k < 3; k++) {
-          var ox = cx + Math.sin(root.phaseTick * (0.9 + k * 0.3) + k * 2.1) * (w * 0.18)
-          var rise = ((root.phaseTick * (0.35 + k * 0.12) + k * 0.33) % 1.0)
-          var oy = h * (0.88 - rise * 0.72)
-          var r = (w * 0.08) * (1.0 - rise * 0.5) * (0.8 + surge * 0.5)
-          ctx.fillStyle = (k === 1) ? String(root.accent2) : String(root.accent1)
+        // Rising Ki plasma bubbles (count & size bubble up with voice input!)
+        var bubbleCount = (root.listening && !root.muted && root.voiceBubble > 0.08) || root.speaking ? 6 : 3
+        ctx.globalAlpha = root.connected ? (0.50 + surge * 0.42) : 0.22
+        for (var k = 0; k < bubbleCount; k++) {
+          var ox = cx + Math.sin(root.phaseTick * (0.85 + k * 0.24) + k * 1.6) * (w * (0.14 + (k % 3) * 0.05))
+          var rise = ((root.phaseTick * (0.32 + k * 0.09 + root.voiceBubble * 0.18) + k * 0.17) % 1.0)
+          var oy = h * (0.90 - rise * 0.76)
+          var r = (w * (0.055 + (k % 2) * 0.03)) * (1.0 - rise * 0.42) * (0.75 + surge * 0.65)
+          ctx.fillStyle = (k % 3 === 1) ? String(root.accent2) : ((k % 3 === 2) ? String(root.accent3) : String(root.accent1))
           ctx.beginPath()
           ctx.arc(ox, oy, Math.max(1.2, r), 0, Math.PI * 2)
           ctx.fill()
         }
 
         // Vegeta Ki lightning arcs when charging/speaking/thinking
-        if (root.connected && (root.speaking || root.thinking || root.listening)) {
+        if (root.connected && (root.speaking || root.thinking || (root.listening && root.voiceBubble > 0.12))) {
           ctx.strokeStyle = String(root.accent3)
-          ctx.lineWidth = 1.2
+          ctx.lineWidth = 1.2 + root.voiceBubble * 0.6
           ctx.globalAlpha = 0.45 + surge * 0.45
           for (var b = 0; b < 2; b++) {
             var a0 = root.phaseTick * (b === 0 ? 1.3 : -1.1) + b * 3.14
@@ -287,7 +289,7 @@ Item {
     // Inner charging Ki core nucleus
     Rectangle {
       anchors.centerIn: parent
-      width: Math.max(10, (root.coreSize * 0.30) * (1.0 + (root.speaking ? root.smoothedLevel * 0.42 : (root.thinking ? 0.22 : root.smoothedLevel * 0.28))))
+      width: Math.max(10, (root.coreSize * 0.30) * (1.0 + (root.thinking ? 0.22 : root.voiceBubble * 0.55)))
       height: width
       radius: width / 2
       color: root.muted ? "#475569" : root.accent1

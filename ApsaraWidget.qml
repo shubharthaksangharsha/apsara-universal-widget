@@ -45,7 +45,11 @@ Item {
   property bool includeThoughts: true
   property bool proactiveAudio: true
   property string speechSpeed: "1.0"
-  property var speechSpeeds: ["0.8", "1.0", "1.2", "1.4"]
+  property var speechSpeeds: ["0.75", "1.0", "1.25", "1.5", "1.75", "2.0"]
+  readonly property bool supportsSpeechSpeed: {
+    var m = String(root.configuredModel || "").toLowerCase()
+    return m.indexOf("gemini-live-1") !== -1 || m.indexOf("gemini-live-duplex-1") !== -1 || m.indexOf("3.1-flash-live") !== -1
+  }
 
   property bool wakewordEnabled: true
   property bool wakewordGreeting: true
@@ -1071,6 +1075,7 @@ Item {
                   }
 
                   Text {
+                    visible: root.supportsSpeechSpeed
                     text: "SPEAKING SPEED"
                     textFormat: Text.PlainText
                     font.family: Commons.Style.font.family
@@ -1080,6 +1085,7 @@ Item {
                   }
 
                   RowLayout {
+                    visible: root.supportsSpeechSpeed
                     width: parent.width
                     spacing: 6
                     Repeater {

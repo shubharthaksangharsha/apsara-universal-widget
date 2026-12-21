@@ -375,14 +375,15 @@ class LiveSessionManager {
 
     const baseInstruction = String(this.systemInstruction || '').trim();
     const speed = String(this.config.speechSpeed || '1.0');
-    const speedHint =
-      speed === '0.8'
-        ? '\n\n[Speaking Pace]\nSpeak slowly, calmly, and clearly (~0.8x pace).'
-        : speed === '1.2'
-          ? '\n\n[Speaking Pace]\nSpeak briskly and energetically (~1.2x pace).'
-          : speed === '1.4'
-            ? '\n\n[Speaking Pace]\nSpeak rapidly and concisely (~1.4x pace).'
-            : '';
+    const speedAllowed = caps.isLive1 || caps.isDuplex || caps.is31FlashLive;
+    const speedHints = {
+      '0.75': '\n\n[Speaking Pace]\nSpeak slowly, deliberately, and clearly (~0.75x pace).',
+      '1.25': '\n\n[Speaking Pace]\nSpeak briskly and energetically (~1.25x pace).',
+      '1.5': '\n\n[Speaking Pace]\nSpeak fast and concisely (~1.5x pace).',
+      '1.75': '\n\n[Speaking Pace]\nSpeak very fast (~1.75x pace) with minimal pauses.',
+      '2.0': '\n\n[Speaking Pace]\nSpeak rapidly at double-time (~2.0x pace), crisp and ultra-concise.',
+    };
+    const speedHint = speedAllowed ? (speedHints[speed] || '') : '';
     const systemInstruction = proactiveVideoActive
       ? `${baseInstruction}${speedHint}\n\n[Proactive Screen & Camera Guidance]\nYou receive live visual frames while screen/camera sharing is active. Speak proactively ONLY when you notice a meaningful change, error, compiler/runtime failure, warning, or helpful insight—stay quiet when the screen is idle or unchanged. Keep proactive comments brief (1-2 sentences).`
       : `${baseInstruction}${speedHint}`;
@@ -539,14 +540,15 @@ class LiveSessionManager {
 
     const baseInstruction = String(this.systemInstruction || '').trim();
     const speed = String(this.config.speechSpeed || '1.0');
-    const speedHint =
-      speed === '0.8'
-        ? '\n\n[Speaking Pace]\nSpeak slowly, calmly, and clearly (~0.8x pace).'
-        : speed === '1.2'
-          ? '\n\n[Speaking Pace]\nSpeak briskly and energetically (~1.2x pace).'
-          : speed === '1.4'
-            ? '\n\n[Speaking Pace]\nSpeak rapidly and concisely (~1.4x pace).'
-            : '';
+    const speedAllowed = caps.isLive1 || caps.isDuplex || caps.is31FlashLive;
+    const speedHints = {
+      '0.75': '\n\n[Speaking Pace]\nSpeak slowly, deliberately, and clearly (~0.75x pace).',
+      '1.25': '\n\n[Speaking Pace]\nSpeak briskly and energetically (~1.25x pace).',
+      '1.5': '\n\n[Speaking Pace]\nSpeak fast and concisely (~1.5x pace).',
+      '1.75': '\n\n[Speaking Pace]\nSpeak very fast (~1.75x pace) with minimal pauses.',
+      '2.0': '\n\n[Speaking Pace]\nSpeak rapidly at double-time (~2.0x pace), crisp and ultra-concise.',
+    };
+    const speedHint = speedAllowed ? (speedHints[speed] || '') : '';
     const systemInstruction = proactiveVideoActive
       ? `${baseInstruction}${speedHint}\n\n[Proactive Screen Guidance]\nYou see the user's live desktop/camera frames. Stay concise and only speak unprompted if something urgent or noteworthy changes on screen.`
       : `${baseInstruction}${speedHint}`;
