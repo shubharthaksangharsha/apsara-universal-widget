@@ -38,10 +38,16 @@ test('Apsara automation tools contain the automation, screen and Omarchy device 
     'inspect_screen',
     'switch_monitor',
     'bye',
+    'control_widget_ui',
+    'control_apsara_settings',
+    'restart_apsara',
+    'get_system_status',
+    'run_python',
     'bluetooth_control',
     'monitor_control',
     'game_control',
     'facecam_control',
+    'turbo_display_control',
   ]);
   assert.equal(DEFAULT_LIVE_MODEL, 'gemini-live-1');
   assert.equal(DEFAULT_CU_MODEL, 'gemini-3.5-flash-lite');

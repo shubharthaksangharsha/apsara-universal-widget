@@ -15,6 +15,7 @@
 const {
   abortableSleep,
   captureScreenshot,
+  captureZoomRegion,
   captureThumbnailBase64,
   classifyActionSafety,
   executeDesktopAction,
@@ -88,6 +89,22 @@ const GRAPH_CUSTOM_TOOLS = [
         intent: { type: 'string' },
       },
       required: ['action', 'target', 'intent'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'zoom_region',
+    description: 'Capture a high-detail cropped screenshot of a small UI region (normalized 0-999 coords) when tiny icons or text need closer inspection.',
+    parameters: {
+      type: 'object',
+      properties: {
+        x: { type: 'integer', description: 'Left normalized X (0-999).' },
+        y: { type: 'integer', description: 'Top normalized Y (0-999).' },
+        width: { type: 'integer', description: 'Normalized width (50-500, default 260).' },
+        height: { type: 'integer', description: 'Normalized height (50-500, default 260).' },
+        intent: { type: 'string' },
+      },
+      required: ['x', 'y', 'intent'],
     },
   },
   {
@@ -578,8 +595,10 @@ class GraphAutomationRunner {
       // NODE: perceive
       let perception = await this._perceiver();
       const monitor = perception.monitor;
-      const initialPng = await this._screenshotter(monitor);
-      const thumb = await this._thumbnailer(monitor);
+      const [initialPng, thumb] = await Promise.all([
+        this._screenshotter(monitor),
+        this._thumbnailer(monitor),
+      ]);
 
       this._emit({
         type: 'cu_started',
@@ -839,6 +858,9 @@ class GraphAutomationRunner {
                 perception.monitors,
                 signal
               );
+            } else if (fname === 'zoom_region') {
+              const z = await captureZoomRegion(perception.monitor, args.x, args.y, args.width, args.height);
+              execRes = { status: 'ok', region: z.region, _zoomBase64: z.buffer.toString('base64') };
             } else if (fname === 'os_fast_action') {
               execRes = await executeOsFastAction(args, signal);
             } else {
@@ -877,8 +899,9 @@ class GraphAutomationRunner {
 
           results.push({ name: fname, callId: call.id, result: actionResult });
 
-          if (fname !== 'wait' && fname !== 'take_screenshot') {
-            await abortableSleep(180, signal);
+          if (fname !== 'wait' && fname !== 'take_screenshot' && fname !== 'zoom_region') {
+            const settleMs = fname === 'jev_click' || fname === 'jev_type' || fname === 'os_fast_action' ? 30 : 75;
+            await abortableSleep(settleMs, signal);
           }
         }
 
@@ -938,8 +961,10 @@ class GraphAutomationRunner {
         // NODE: perceive (next turn: refreshed screenshot + updated Jev AX/CDP element table)
         this._emit({ type: 'cu_node', taskId, node: 'perceive' });
         perception = await this._perceiver();
-        const pngBuf = await this._screenshotter(perception.monitor);
-        const stepThumb = await this._thumbnailer(perception.monitor);
+        const [pngBuf, stepThumb] = await Promise.all([
+          this._screenshotter(perception.monitor),
+          this._thumbnailer(perception.monitor),
+        ]);
         if (stepThumb) {
           this._emit({ type: 'cu_preview', taskId, preview: stepThumb, monitor: perception.monitor.name });
         }
@@ -951,11 +976,9 @@ class GraphAutomationRunner {
           .map((el) => `${el.id}[${el.role}] "${el.name}"`)
           .join(', ');
 
-        const functionResponses = results.map(({ name, callId, result }) => ({
-          type: 'function_result',
-          name,
-          call_id: callId,
-          result: [
+        const functionResponses = results.map(({ name, callId, result }) => {
+          const { _zoomBase64, ...cleanResult } = result || {};
+          const items = [
             {
               type: 'text',
               text: JSON.stringify({
@@ -963,7 +986,7 @@ class GraphAutomationRunner {
                 window_app: perception.activeWindow.app,
                 window_title: perception.activeWindow.title,
                 jev_elements: jevSummary,
-                ...result,
+                ...cleanResult,
               }),
             },
             {
@@ -971,8 +994,21 @@ class GraphAutomationRunner {
               data: b64,
               mime_type: 'image/png',
             },
-          ],
-        }));
+          ];
+          if (_zoomBase64) {
+            items.push({
+              type: 'image',
+              data: _zoomBase64,
+              mime_type: 'image/jpeg',
+            });
+          }
+          return {
+            type: 'function_result',
+            name,
+            call_id: callId,
+            result: items,
+          };
+        });
 
         // NODE: reason (next turn)
         this._emit({ type: 'cu_node', taskId, node: 'reason', jevCount: perception.elements.length });

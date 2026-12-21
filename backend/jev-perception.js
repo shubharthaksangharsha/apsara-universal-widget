@@ -161,7 +161,10 @@ async function discoverCdpElements(activeWin = null, port = 9222) {
       role: String(d.role || 'dom'),
       name: String(d.name || ''),
       gx: offsetX + Number(d.vx),
-      gy: offsetY + Number(d.vy) + 72, // rough browser chrome offset only when activeWin top matches
+      gy: offsetY + Number(d.vy) + 72, // rough fallback if OS cursor is ever needed
+      vx: Number(d.vx),
+      vy: Number(d.vy),
+      wsUrl: pageTab.webSocketDebuggerUrl,
       w: Number(d.w || 0),
       h: Number(d.h || 0),
       focused: false,
@@ -175,11 +178,12 @@ async function discoverCdpElements(activeWin = null, port = 9222) {
  * Collect Jev-style structured perception snapshot (monitor, open windows, AX/CDP element table).
  */
 async function captureJevPerception(monitorOverride = null) {
-  const { monitor, monitors } = monitorOverride
-    ? { monitor: monitorOverride, monitors: [monitorOverride] }
-    : await getActiveMonitor();
-
-  const winCtx = await getWindowContext();
+  const [{ monitor, monitors }, winCtx] = await Promise.all([
+    monitorOverride
+      ? Promise.resolve({ monitor: monitorOverride, monitors: [monitorOverride] })
+      : getActiveMonitor(),
+    getWindowContext(),
+  ]);
   const isBrowser = /chrom|brave|firefox|zen|vivaldi|edge|librewolf/i.test(winCtx.active.app || '');
 
   const [atspiList, cdpList] = await Promise.all([
@@ -249,6 +253,90 @@ function formatJevPromptContext(goal, perception, note = '') {
   return lines.join('\n');
 }
 
+async function executeCdpDirect(target, fname, args = {}) {
+  if (!target?.wsUrl || !Number.isFinite(target.vx) || !Number.isFinite(target.vy)) {
+    return null;
+  }
+  return new Promise((resolve) => {
+    const ws = new WebSocket(target.wsUrl);
+    let seqId = 1;
+    const sendCdp = (method, params = {}) => {
+      const id = seqId++;
+      ws.send(JSON.stringify({ id, method, params }));
+      return id;
+    };
+    const timer = setTimeout(() => {
+      try { ws.close(); } catch {}
+      resolve(null);
+    }, 1200);
+    ws.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    ws.on('open', () => {
+      const button = String(args.button || 'left').toLowerCase();
+      const clickCount = args.double_click ? 2 : 1;
+      sendCdp('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: target.vx,
+        y: target.vy,
+      });
+      sendCdp('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: target.vx,
+        y: target.vy,
+        button,
+        clickCount,
+      });
+      const lastId = sendCdp('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: target.vx,
+        y: target.vy,
+        button,
+        clickCount,
+      });
+      if (fname === 'jev_type') {
+        const text = String(args.text ?? '');
+        if (text) sendCdp('Input.insertText', { text });
+        if (args.press_enter) {
+          sendCdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+          sendCdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+        }
+      }
+      ws._doneId = seqId - 1;
+      void lastId;
+    });
+    ws.on('message', (data) => {
+      try {
+        const msg = JSON.parse(data.toString());
+        if (msg.id && msg.id >= (ws._doneId || 1)) {
+          clearTimeout(timer);
+          try { ws.close(); } catch {}
+          resolve({ ok: true, method: 'cdp_direct' });
+        }
+      } catch {
+        // ignore
+      }
+    });
+  });
+}
+
+async function executeAtspiDirect(target) {
+  if (!target?.hasAction) return null;
+  try {
+    const { stdout } = await execFileAsync(
+      'python3',
+      [ATSPI_SCRIPT, '--do-action', String(target.gx), String(target.gy), String(target.name || '')],
+      { timeout: 700, env: resolveWaylandEnv() }
+    );
+    const parsed = JSON.parse(stdout || '{}');
+    if (parsed && parsed.ok) return parsed;
+  } catch {
+    // fallback to cursor click
+  }
+  return null;
+}
+
 async function executeJevAction(fname, args = {}, elementsMap, monitor, monitors, signal) {
   const eid = String(args.element_id || '').trim().toUpperCase();
   const target = elementsMap?.get(eid);
@@ -256,8 +344,40 @@ async function executeJevAction(fname, args = {}, elementsMap, monitor, monitors
     throw new Error(`Unknown Jev element_id "${eid}" in current frame; inspect screenshot or pick an active J# ID.`);
   }
 
+  // 1. Semantic CDP direct click/type (<20ms, zero cursor warp, zero HiDPI drift)
+  if (target.source === 'cdp' && target.wsUrl) {
+    const cdpRes = await executeCdpDirect(target, fname, args);
+    if (cdpRes?.ok) {
+      return {
+        status: 'ok',
+        method: 'cdp_direct',
+        element_id: eid,
+        target: target.name,
+        source: target.source,
+        x: target.vx,
+        y: target.vy,
+      };
+    }
+  }
+
+  // 2. Semantic AT-SPI Action.doAction(0) for native GTK/Qt widgets
+  if (target.source === 'atspi' && fname === 'jev_click' && !args.double_click && (!args.button || args.button === 'left')) {
+    const atspiRes = await executeAtspiDirect(target);
+    if (atspiRes?.ok) {
+      return {
+        status: 'ok',
+        method: 'atspi_action',
+        element_id: eid,
+        target: target.name,
+        source: target.source,
+        x: target.gx,
+        y: target.gy,
+      };
+    }
+  }
+
   await moveCursor(target.gx, target.gy, monitor, monitors);
-  await abortableSleep(55, signal);
+  await abortableSleep(20, signal);
 
   if (fname === 'jev_click') {
     const btn = String(args.button || 'left').toLowerCase();

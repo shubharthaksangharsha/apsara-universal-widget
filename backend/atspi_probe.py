@@ -71,6 +71,13 @@ def _collect_window_elements(root, max_elements: int = 55, max_visit: int = 750)
                         if rect.width >= 6 and rect.height >= 6 and rect.x >= -2000 and rect.y >= -2000:
                             name = (node.get_name() or "").strip()
                             if name:
+                                act_iface = None
+                                has_action = False
+                                try:
+                                    act_iface = node.get_action_iface()
+                                    has_action = bool(act_iface is not None and act_iface.get_n_actions() > 0)
+                                except Exception:
+                                    has_action = False
                                 out.append({
                                     "role": role,
                                     "name": name[:80],
@@ -81,6 +88,7 @@ def _collect_window_elements(root, max_elements: int = 55, max_visit: int = 750)
                                     "w": int(rect.width),
                                     "h": int(rect.height),
                                     "focused": _has_state(node, Atspi.StateType.FOCUSED),
+                                    "hasAction": has_action,
                                 })
                 except Exception:
                     pass
@@ -145,7 +153,81 @@ def extract_active_elements(target_pid: int | None = None, max_elements: int = 5
     return {"ok": True, "app": chosen_app, "elements": elements}
 
 
+def do_action_at(gx: int, gy: int, name: str = "", target_pid: int | None = None) -> dict:
+    try:
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+    except Exception as exc:
+        return {"ok": False, "error": f"Atspi unavailable: {exc}"}
+
+    desktop = Atspi.get_desktop(0)
+    if desktop is None:
+        return {"ok": False, "error": "no desktop"}
+
+    n_apps = min(desktop.get_child_count(), 40)
+    for i in range(n_apps):
+        app = desktop.get_child_at_index(i)
+        if app is None:
+            continue
+        if target_pid:
+            try:
+                if int(app.get_process_id()) != int(target_pid):
+                    continue
+            except Exception:
+                continue
+        n_wins = min(app.get_child_count(), 20)
+        for j in range(n_wins):
+            win = app.get_child_at_index(j)
+            if win is None:
+                continue
+            stack: list[tuple[object, int]] = [(win, 0)]
+            visited = 0
+            while stack and visited < 750:
+                node, depth = stack.pop()
+                if depth > 18 or node is None:
+                    continue
+                visited += 1
+                try:
+                    role = (node.get_role_name() or "").strip().lower()
+                except Exception:
+                    role = ""
+                if role in INTERACTIVE_ROLES:
+                    try:
+                        comp = node.get_component_iface()
+                        if comp is not None:
+                            rect = comp.get_extents(Atspi.CoordType.SCREEN)
+                            cx = int(round(rect.x + rect.width / 2.0))
+                            cy = int(round(rect.y + rect.height / 2.0))
+                            node_name = (node.get_name() or "").strip()[:80]
+                            if abs(cx - gx) <= 10 and abs(cy - gy) <= 10 and (not name or node_name == name):
+                                act = node.get_action_iface()
+                                if act is not None and act.get_n_actions() > 0:
+                                    ok = bool(act.do_action(0))
+                                    return {"ok": ok, "method": "atspi_action", "name": node_name}
+                    except Exception:
+                        pass
+                try:
+                    count = min(node.get_child_count(), 120)
+                    for k in range(count - 1, -1, -1):
+                        stack.append((node.get_child_at_index(k), depth + 1))
+                except Exception:
+                    pass
+    return {"ok": False, "error": "element not found or no action interface"}
+
+
 def main() -> int:
+    if len(sys.argv) >= 5 and sys.argv[1] == "--do-action":
+        gx = int(sys.argv[2])
+        gy = int(sys.argv[3])
+        name = sys.argv[4]
+        pid = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5].isdigit() else None
+        res = do_action_at(gx, gy, name, target_pid=pid)
+        sys.stdout.write(json.dumps(res, ensure_ascii=False))
+        sys.stdout.flush()
+        return 0
+
     pid = None
     if len(sys.argv) > 1:
         try:

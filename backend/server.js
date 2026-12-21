@@ -446,11 +446,13 @@ function createAutomationBackend({
     }
   }
 
-  function notifyLiveSessions(text) {
+  let lastLiveProgressAt = 0;
+
+  function notifyLiveSessions(text, { turnComplete = true } = {}) {
     for (const mgr of activeManagers) {
       if (mgr.session && mgr.setupCompleted && mgr.activeCaps?.supportsDiscreteInput !== false) {
         try {
-          mgr.sendClientContent(text, { turnComplete: true, role: 'user' });
+          mgr.sendClientContent(text, { turnComplete, role: 'user' });
         } catch {
           // Ignore closing socket
         }
@@ -477,17 +479,37 @@ function createAutomationBackend({
       }
       broadcastBridgeJson(bridgeAiStatusSnapshot());
 
-      if (evt.type === 'cu_gate') {
+      if (evt.type === 'cu_started') {
+        lastLiveProgressAt = Date.now();
         notifyLiveSessions(
-          `[System Notice] Action "${evt.intent}" requires user approval: ${evt.explanation}. Briefly inform the user to tap Approve or Deny.`
+          `[Live Event] Automation started: "${evt.goal}" (${evt.cuModel}, ${evt.jevCount || 0} UI elements).`,
+          { turnComplete: false }
+        );
+      } else if (evt.type === 'cu_step' && (evt.status === 'done' || evt.status === 'error')) {
+        const now = Date.now();
+        if (now - lastLiveProgressAt >= 3500) {
+          lastLiveProgressAt = now;
+          const label = evt.intent || evt.action;
+          const errInfo = evt.error ? ` — ${String(evt.error).slice(0, 80)}` : '';
+          notifyLiveSessions(
+            `[Live Event] Step #${evt.seq}: ${label} (${evt.status}${errInfo}).`,
+            { turnComplete: false }
+          );
+        }
+      } else if (evt.type === 'cu_gate') {
+        notifyLiveSessions(
+          `[System Notice] Action "${evt.intent}" requires user approval: ${evt.explanation}. Briefly inform the user to tap Approve or Deny.`,
+          { turnComplete: true }
         );
       } else if (evt.type === 'cu_take_control' && evt.active) {
         notifyLiveSessions(
-          `[System Notice] Automation paused in Take Control mode: ${evt.reason}. Let the user know they can control the screen now and tap Hand Back when ready.`
+          `[System Notice] Automation paused in Take Control mode: ${evt.reason}. Let the user know they can control the screen now and tap Hand Back when ready.`,
+          { turnComplete: true }
         );
       } else if (evt.type === 'cu_done') {
         notifyLiveSessions(
-          `[Desktop Automation ${String(evt.status || 'done').toUpperCase()}] Goal: "${evt.goal}". Outcome: ${evt.summary || evt.error || evt.status}`
+          `[Desktop Automation ${String(evt.status || 'done').toUpperCase()}] Goal: "${evt.goal}". Outcome: ${evt.summary || evt.error || evt.status}`,
+          { turnComplete: true }
         );
       }
     },

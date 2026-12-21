@@ -425,6 +425,25 @@ async function captureScreenshot(monitor) {
   return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
 }
 
+async function captureZoomRegion(monitor, normX, normY, normW = 260, normH = 260) {
+  const gx0 = Math.round(monitor.x + (Math.max(0, Math.min(999, Number(normX) || 0)) / 1000) * monitor.logicalWidth);
+  const gy0 = Math.round(monitor.y + (Math.max(0, Math.min(999, Number(normY) || 0)) / 1000) * monitor.logicalHeight);
+  const w = Math.max(80, Math.min(monitor.logicalWidth, Math.round((Math.max(50, Math.min(1000, Number(normW) || 260)) / 1000) * monitor.logicalWidth)));
+  const h = Math.max(80, Math.min(monitor.logicalHeight, Math.round((Math.max(50, Math.min(1000, Number(normH) || 260)) / 1000) * monitor.logicalHeight)));
+  const x = Math.max(monitor.x, Math.min(monitor.x + monitor.logicalWidth - w, gx0));
+  const y = Math.max(monitor.y, Math.min(monitor.y + monitor.logicalHeight - h, gy0));
+  const geom = `${x},${y} ${w}x${h}`;
+  const { stdout } = await waylandExec('grim', ['-s', '1', '-t', 'jpeg', '-q', '88', '-g', geom, '-'], {
+    encoding: 'buffer',
+    timeout: 5000,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  return {
+    buffer: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout),
+    region: { x, y, w, h },
+  };
+}
+
 async function captureThumbnailBase64(monitor) {
   try {
     const args = ['-s', '0.45', '-t', 'jpeg', '-q', '55'];
@@ -574,7 +593,7 @@ async function executeDesktopAction(fname, args = {}, monitor, signal, monitors 
     if (args.x !== undefined && args.y !== undefined) {
       moved = denormalizeCoords(args.x, args.y, monitor);
       await moveCursor(moved.globalX, moved.globalY, monitor, monitors);
-      await abortableSleep(55, signal);
+      await abortableSleep(20, signal);
     }
 
     if (fname === 'double_click' || fname === 'triple_click') {
@@ -1259,5 +1278,6 @@ module.exports = {
   switchDesktopMonitor,
   getActiveWindowInfo,
   captureScreenshot,
+  captureZoomRegion,
   captureThumbnailBase64,
 };
