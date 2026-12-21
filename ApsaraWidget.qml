@@ -2699,7 +2699,31 @@ Item {
               muted: root.micMuted
               audioLevel: root.audioLevel
               coreSize: 38
+              themeId: root.widgetTheme
               onClicked: root.minimized = false
+            }
+
+            Rectangle {
+              width: 26
+              height: 26
+              radius: 13
+              anchors.verticalCenter: parent.verticalCenter
+              color: Qt.rgba(1, 1, 1, 0.08)
+              border.width: 1
+              border.color: root.surfaceBorder
+              Text {
+                anchors.centerIn: parent
+                text: "✕"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: 11
+                color: root.surfaceText
+              }
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.close()
+              }
             }
           }
         }
@@ -2731,6 +2755,7 @@ Item {
               muted: root.micMuted
               audioLevel: root.audioLevel
               coreSize: 52
+              themeId: root.widgetTheme
               onClicked: root.toggleVoice()
             }
 

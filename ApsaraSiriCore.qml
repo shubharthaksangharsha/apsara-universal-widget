@@ -12,7 +12,32 @@ Item {
   property bool muted: false
   property real audioLevel: 0.0
   property int coreSize: 54
+  property string themeId: "omarchy"
   signal clicked()
+
+  readonly property color themeCoreBg: {
+    if (themeId === "auz") return "#13110d"
+    if (themeId === "swiss") return "#140b0b"
+    if (themeId === "stripe") return "#0d1021"
+    if (themeId === "linear") return "#0b0c10"
+    return "#060913"
+  }
+  readonly property color themePrimary: {
+    if (themeId === "auz") return "#f59e0b"
+    if (themeId === "swiss") return "#ef4444"
+    if (themeId === "stripe") return "#6366f1"
+    if (themeId === "linear") return "#38bdf8"
+    if (themeId === "vegeta") return "#c084fc"
+    return "#38bdf8"
+  }
+  readonly property color themeSecondary: {
+    if (themeId === "auz") return "#fbbf24"
+    if (themeId === "swiss") return "#fb7185"
+    if (themeId === "stripe") return "#ec4899"
+    if (themeId === "linear") return "#818cf8"
+    if (themeId === "vegeta") return "#fbbf24"
+    return "#a855f7"
+  }
 
   readonly property string visualState: {
     if (speaking) return "speaking"
@@ -23,27 +48,27 @@ Item {
     return "disconnected"
   }
 
-  // Vegeta Ultra Ego & Ki Charging palette (from ~/theme-manager/themes/vegeta/colors.toml)
+  // Theme-reactive Ultra Ego / Ki Charging palette
   readonly property color accent1: {
-    if (visualState === "speaking") return "#c084fc"   // Ultra Ego magenta-purple
-    if (visualState === "listening") return "#38bdf8"  // Saiyajin Blue / Cyan Ki
-    if (visualState === "thinking") return "#fbbf24"   // Golden Super/Overdrive Ki
+    if (visualState === "speaking") return themeId === "omarchy" ? "#c084fc" : themePrimary
+    if (visualState === "listening") return themePrimary
+    if (visualState === "thinking") return themeSecondary
     if (visualState === "muted") return "#7a8fb8"
-    return "#38bdf8"
+    return themePrimary
   }
 
   readonly property color accent2: {
-    if (visualState === "speaking") return "#fbbf24"   // Golden Ki lightning
-    if (visualState === "listening") return "#34d399"  // Emerald energy spark
-    if (visualState === "thinking") return "#a855f7"   // Ultra Ego purple surge
-    return "#a855f7"
+    if (visualState === "speaking") return themeSecondary
+    if (visualState === "listening") return themeId === "omarchy" ? "#34d399" : themeSecondary
+    if (visualState === "thinking") return themePrimary
+    return themeSecondary
   }
 
   readonly property color accent3: {
-    if (visualState === "speaking") return "#38bdf8"
-    if (visualState === "listening") return "#c084fc"
+    if (visualState === "speaking") return themePrimary
+    if (visualState === "listening") return themeSecondary
     if (visualState === "thinking") return "#fde047"
-    return "#fbbf24"
+    return themeSecondary
   }
 
   property real phaseTick: 0.0
@@ -210,7 +235,7 @@ Item {
     width: root.coreSize - 4
     height: root.coreSize - 4
     radius: width / 2
-    color: "#060913"
+    color: root.themeCoreBg
     border.width: 1.5
     border.color: root.connected ? Qt.rgba(root.accent1.r, root.accent1.g, root.accent1.b, 0.45) : Qt.rgba(1, 1, 1, 0.14)
     clip: true
