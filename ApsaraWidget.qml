@@ -2635,6 +2635,38 @@ Item {
             spacing: Commons.Style.space(8)
 
             Rectangle {
+              visible: root.supportsSpeechSpeed
+              width: miniSpdLbl.implicitWidth + 12
+              height: 30
+              radius: 15
+              anchors.verticalCenter: parent.verticalCenter
+              color: Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.16)
+              border.width: 1
+              border.color: Commons.Color.accent
+              Text {
+                id: miniSpdLbl
+                anchors.centerIn: parent
+                text: root.speechSpeed + "x"
+                textFormat: Text.PlainText
+                font.family: Commons.Style.font.family
+                font.pixelSize: 10
+                font.bold: true
+                color: Commons.Color.accent
+              }
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  var spds = root.speechSpeeds
+                  var idx = spds.indexOf(root.speechSpeed)
+                  var next = spds[(idx + 1) % spds.length]
+                  root.speechSpeed = next
+                  root.sendCtl({ cmd: "set_live_config", config: { speechSpeed: next } })
+                }
+              }
+            }
+
+            Rectangle {
               width: 30
               height: 30
               radius: 15
