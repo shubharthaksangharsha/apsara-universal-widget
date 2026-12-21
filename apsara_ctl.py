@@ -879,12 +879,18 @@ class ApsaraDaemon:
             if next_frame_ts < now - 0.15:
                 next_frame_ts = now
             next_frame_ts += frame_sec
-            was_speaking = True
-            self.speaking_until = max(self.speaking_until, now + 0.25)
             lvl = pcm16_rms_level(frame)
-            if now - self.last_spk_emit > 0.045:
-                self.last_spk_emit = now
-                emit({"event": "audio_level", "speaking": True, "level": lvl})
+            if lvl >= 0.015:
+                was_speaking = True
+                self.speaking_until = max(self.speaking_until, now + 0.25)
+                if now - self.last_spk_emit > 0.045:
+                    self.last_spk_emit = now
+                    emit({"event": "audio_level", "speaking": True, "level": lvl})
+            elif was_speaking and now > self.speaking_until + 0.12:
+                was_speaking = False
+                emit({"event": "audio_level", "speaking": False, "level": 0.0})
+                if self.voice_active and self.session_seq == seq:
+                    emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
 
     def start_voice(self, wake_greeting: bool = False) -> None:
         with self.state_lock:

@@ -1006,8 +1006,42 @@ function createAutomationBackend({
 
     let manager = null;
     const executeAutomationTool = createLiveExecutorFor(() => manager);
+    let lastDuplexToolAt = 0;
+    let lastDuplexUserText = '';
+    let duplexIntentTimer = null;
+
+    const handleDuplexFallbackIntent = (text) => {
+      if (!manager?.activeCaps?.isDuplex) return;
+      if (Date.now() - lastDuplexToolAt < 3500) return;
+      const t = String(text || '').trim();
+      if (!t) return;
+      if (/\b(bye|goodbye|bye bye|shut down|exit apsara)\b/i.test(t)) {
+        lastDuplexToolAt = Date.now();
+        safeSend({ type: 'trigger_bye', data: { farewell: 'Goodbye!' } });
+      } else if (/\b(open|show|switch to)\b.*\b(agent|automation)\b.*\b(window|card|panel)\b/i.test(t)) {
+        lastDuplexToolAt = Date.now();
+        broadcastToClients({ type: 'widget_ui_command', data: { action: 'show_automation' } });
+      } else if (/\b(close|hide)\b.*\b(agent|automation)\b.*\b(window|card|panel)\b/i.test(t)) {
+        lastDuplexToolAt = Date.now();
+        broadcastToClients({ type: 'widget_ui_command', data: { action: 'hide_automation' } });
+      } else if (/\b(open|show)\b.*\bsettings\b/i.test(t)) {
+        lastDuplexToolAt = Date.now();
+        broadcastToClients({ type: 'widget_ui_command', data: { action: 'open_settings' } });
+      } else if (/\b(close|hide)\b.*\bsettings\b/i.test(t)) {
+        lastDuplexToolAt = Date.now();
+        broadcastToClients({ type: 'widget_ui_command', data: { action: 'close_settings' } });
+      } else if (/\bminimize\b/i.test(t)) {
+        lastDuplexToolAt = Date.now();
+        broadcastToClients({ type: 'widget_ui_command', data: { action: 'minimize' } });
+      }
+    };
 
     const executeTrackedTool = async (fnName, fnArgs) => {
+      lastDuplexToolAt = Date.now();
+      if (duplexIntentTimer) {
+        clearTimeout(duplexIntentTimer);
+        duplexIntentTimer = null;
+      }
       const outcome = await executeAutomationTool(fnName, fnArgs);
       if (fnName === 'bye' && outcome?.result?.action === 'bye') {
         safeSend({ type: 'trigger_bye', data: { farewell: outcome.result.farewell } });
@@ -1051,6 +1085,11 @@ function createAutomationBackend({
             safeSend({ type: 'error', error: evt.message, message: evt.message });
             break;
           default:
+            if (evt.type === 'transcript' && evt.role === 'user' && manager?.activeCaps?.isDuplex) {
+              lastDuplexUserText = String(evt.text || '');
+              if (duplexIntentTimer) clearTimeout(duplexIntentTimer);
+              duplexIntentTimer = setTimeout(() => handleDuplexFallbackIntent(lastDuplexUserText), 950);
+            }
             safeSend(evt);
             break;
         }

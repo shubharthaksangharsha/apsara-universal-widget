@@ -549,9 +549,12 @@ class LiveSessionManager {
       '2.0': '\n\n[Speaking Pace]\nSpeak rapidly at double-time (~2.0x pace), crisp and ultra-concise.',
     };
     const speedHint = speedAllowed ? (speedHints[speed] || '') : '';
+    const duplexRule = caps.isDuplex
+      ? '\n\n[CRITICAL TOOL EXECUTION RULE]\nYou MUST invoke your function tools whenever the user asks to act, open/close/switch widget windows (control_widget_ui), check system/battery (get_system_status), run Python (run_python), automate desktop tasks (run_computer_task), or exit/say goodbye (bye). NEVER say "shutting down", "opening the window", or "switching now" without actually calling the corresponding tool first.'
+      : '';
     const systemInstruction = proactiveVideoActive
-      ? `${baseInstruction}${speedHint}\n\n[Proactive Screen Guidance]\nYou see the user's live desktop/camera frames. Stay concise and only speak unprompted if something urgent or noteworthy changes on screen.`
-      : `${baseInstruction}${speedHint}`;
+      ? `${baseInstruction}${speedHint}${duplexRule}\n\n[Proactive Screen Guidance]\nYou see the user's live desktop/camera frames. Stay concise and only speak unprompted if something urgent or noteworthy changes on screen.`
+      : `${baseInstruction}${speedHint}${duplexRule}`;
 
     const genConfig = {
       speech_config: [{ voice: this.config.voice || 'Aoede', language: 'en-US' }],
