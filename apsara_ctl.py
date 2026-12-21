@@ -375,6 +375,14 @@ class ApsaraDaemon:
         raw_sources = self._pactl_json(["list", "sources"]) or []
         raw_sinks = self._pactl_json(["list", "sinks"]) or []
 
+        def _node_available(node: dict, active_name: str) -> bool:
+            if node.get("name") == active_name:
+                return True
+            ports = node.get("ports") or []
+            if not ports:
+                return True
+            return any(str(p.get("availability") or "") != "not available" for p in ports if isinstance(p, dict))
+
         sources: list[dict] = []
         src_labels: dict[str, str] = {}
         for s in raw_sources:
@@ -385,7 +393,7 @@ class ApsaraDaemon:
                 continue
             desc = str(s.get("description") or name)
             src_labels[name] = desc
-            if name.endswith(".monitor") or "apsara_aec" in name:
+            if name.endswith(".monitor") or "apsara_aec" in name or not _node_available(s, def_src):
                 continue
             sources.append({
                 "name": name,
@@ -403,7 +411,7 @@ class ApsaraDaemon:
                 continue
             desc = str(s.get("description") or name)
             sink_labels[name] = desc
-            if "apsara_aec" in name:
+            if "apsara_aec" in name or not _node_available(s, def_sink):
                 continue
             sinks.append({
                 "name": name,
