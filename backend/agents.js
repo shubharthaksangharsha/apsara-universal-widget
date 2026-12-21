@@ -21,26 +21,25 @@ const {
   DEFAULT_GEMINI4_MODEL,
   normalizeAgentThinkingLevel,
   resolveGeminiApiKey,
+  getCachedGenAIClient,
 } = require('./models');
 
 const STATE_DIR = path.join(os.homedir(), '.config', 'apsara-widget');
 const AGENTS_STATE_PATH = path.join(STATE_DIR, 'agents.json');
 const MAX_HISTORY = 40;
+const STREAM_EMIT_INTERVAL_MS = 180;
 
 const emitter = new EventEmitter();
 const tasks = new Map(); // id -> task record
 const activeAborts = new Map(); // id -> { cancelled: boolean }
+const lastStreamEmitAt = new Map(); // id -> timestamp
 
 function nowIso() {
   return new Date().toISOString();
 }
 
 function getGenAIClient() {
-  const apiKey = resolveGeminiApiKey();
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured');
-  }
-  return new GoogleGenAI({ apiKey });
+  return getCachedGenAIClient(GoogleGenAI, { apiKey: resolveGeminiApiKey() });
 }
 
 function ensureStateDir() {
@@ -73,15 +72,22 @@ function loadHistory() {
 function saveHistory() {
   try {
     ensureStateDir();
-    const list = Array.from(tasks.values())
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .slice(0, MAX_HISTORY)
-      .map((t) => ({
-        ...t,
-        outputText: typeof t.outputText === 'string' ? t.outputText.slice(0, 60000) : '',
-        thoughtSummary: typeof t.thoughtSummary === 'string' ? t.thoughtSummary.slice(0, 12000) : '',
-      }));
-    fs.writeFileSync(AGENTS_STATE_PATH, JSON.stringify(list, null, 2), 'utf8');
+    const sorted = Array.from(tasks.values())
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    const keepList = sorted.slice(0, MAX_HISTORY);
+    const keepIds = new Set(keepList.map((t) => t.id));
+    for (const [id, task] of tasks.entries()) {
+      if (!keepIds.has(id) && task.status !== 'in_progress' && task.status !== 'queued') {
+        tasks.delete(id);
+        lastStreamEmitAt.delete(id);
+      }
+    }
+    const list = keepList.map((t) => ({
+      ...t,
+      outputText: typeof t.outputText === 'string' ? t.outputText.slice(0, 60000) : '',
+      thoughtSummary: typeof t.thoughtSummary === 'string' ? t.thoughtSummary.slice(0, 12000) : '',
+    }));
+    fs.writeFileSync(AGENTS_STATE_PATH, JSON.stringify(list), 'utf8');
   } catch {
     // Best effort persistence
   }
@@ -187,26 +193,34 @@ function extractTextFromInteraction(interaction) {
 
 function emitUpdate(task, extra = {}) {
   task.updatedAt = nowIso();
+  if (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted') {
+    lastStreamEmitAt.delete(task.id);
+  }
   tasks.set(task.id, task);
   const snapshot = publicTaskSummary(task);
   emitter.emit('update', { ...snapshot, ...extra });
   return snapshot;
 }
 
-function publicTaskSummary(task) {
+function publicTaskSummary(task, { compact = false } = {}) {
   if (!task) return null;
+  const fullThought = task.thoughtSummary || '';
+  const fullOutput = task.outputText || '';
+  const promptText = task.prompt || '';
   return {
     id: task.id,
     interactionId: task.interactionId || null,
     model: task.model,
     modelLabel: task.modelLabel,
     kind: task.kind,
-    prompt: task.prompt,
+    prompt: compact && promptText.length > 300 ? `${promptText.slice(0, 300)}...` : promptText,
     status: task.status,
     source: task.source || 'ui',
     thinkingLevel: task.thinkingLevel || null,
-    thoughtSummary: task.thoughtSummary || '',
-    outputText: task.outputText || '',
+    thoughtSummary: compact && fullThought.length > 1800 ? fullThought.slice(-1800) : fullThought,
+    thoughtLength: fullThought.length,
+    outputText: compact && fullOutput.length > 400 ? fullOutput.slice(0, 400) : fullOutput,
+    outputLength: fullOutput.length,
     error: task.error || null,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
@@ -258,18 +272,30 @@ async function consumeInteractionStream(ai, task, initialStream, onUpdate) {
             const delta = event.delta;
             if (!delta) break;
             if (delta.type === 'text' && typeof delta.text === 'string') {
-              task.outputText = (task.outputText || '') + delta.text;
-              emitUpdate(task, { eventType: 'text_delta', deltaText: delta.text });
-              if (onUpdate) onUpdate(publicTaskSummary(task));
+              if ((task.outputText || '').length < 120000) {
+                task.outputText = (task.outputText || '') + delta.text;
+              }
+              const nowMs = Date.now();
+              if (nowMs - (lastStreamEmitAt.get(task.id) || 0) >= STREAM_EMIT_INTERVAL_MS) {
+                lastStreamEmitAt.set(task.id, nowMs);
+                emitUpdate(task, { eventType: 'text_delta', deltaText: delta.text });
+                if (onUpdate) onUpdate(publicTaskSummary(task));
+              }
             } else if (delta.type === 'thought_summary') {
               const thoughtText =
                 typeof delta.content === 'string'
                   ? delta.content
                   : delta.content?.text || delta.text || '';
               if (thoughtText) {
-                task.thoughtSummary = (task.thoughtSummary || '') + thoughtText;
-                emitUpdate(task, { eventType: 'thought_delta', deltaThought: thoughtText });
-                if (onUpdate) onUpdate(publicTaskSummary(task));
+                if ((task.thoughtSummary || '').length < 24000) {
+                  task.thoughtSummary = (task.thoughtSummary || '') + thoughtText;
+                }
+                const nowMs = Date.now();
+                if (nowMs - (lastStreamEmitAt.get(task.id) || 0) >= STREAM_EMIT_INTERVAL_MS) {
+                  lastStreamEmitAt.set(task.id, nowMs);
+                  emitUpdate(task, { eventType: 'thought_delta', deltaThought: thoughtText });
+                  if (onUpdate) onUpdate(publicTaskSummary(task));
+                }
               }
             }
             break;
@@ -477,6 +503,7 @@ async function runBackgroundAgent({
       }
     } finally {
       activeAborts.delete(localId);
+      lastStreamEmitAt.delete(localId);
     }
   })();
 
@@ -552,10 +579,12 @@ async function getAgentStatus(idOrInteractionId, { refresh = true } = {}) {
   return publicTaskSummary(task);
 }
 
-function listAgents() {
+function listAgents({ compact = false, limit = MAX_HISTORY } = {}) {
+  const maxItems = Number.isFinite(limit) && limit > 0 ? Math.min(MAX_HISTORY, Math.floor(limit)) : MAX_HISTORY;
   return Array.from(tasks.values())
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-    .map(publicTaskSummary);
+    .slice(0, maxItems)
+    .map((t) => publicTaskSummary(t, { compact }));
 }
 
 async function cancelAgent(idOrInteractionId) {

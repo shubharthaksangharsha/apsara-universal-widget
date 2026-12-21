@@ -843,9 +843,9 @@ wss.on('connection', (clientWs) => {
 
 // ==================== HTTP API Endpoints ====================
 
-app.get('/health', async (req, res) => {
+function buildHealthPayload() {
   const activeManager = activeManagers.values().next().value;
-  res.json({
+  return {
     status: 'ok',
     service: 'Apsara Live Backend',
     omarchy: isOmarchy(),
@@ -860,6 +860,38 @@ app.get('/health', async (req, res) => {
     },
     wakeword: {
       ...wakewordConfig,
+      status: readWakewordStatus(),
+    },
+  };
+}
+
+app.get('/health', async (req, res) => {
+  res.json(buildHealthPayload());
+});
+
+app.get('/api/snapshot', (req, res) => {
+  const compact = req.query.compact === '1' || req.query.compact === 'true';
+  const limitRaw = Number(req.query.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(40, Math.floor(limitRaw)) : undefined;
+  res.json({
+    success: true,
+    health: buildHealthPayload(),
+    live: {
+      success: true,
+      config: {
+        ...serverLiveConfig,
+        capabilities: liveModelCapabilities(serverLiveConfig.model),
+      },
+      models: LIVE_MODELS,
+      voices: AVAILABLE_VOICES,
+      gemini4Models: GEMINI4_MODELS,
+    },
+    agents: listAgents({ compact, limit }),
+    tools: getAllTools(),
+    wakeword: {
+      success: true,
+      config: { ...wakewordConfig },
+      sounds: listWakewordSounds(),
       status: readWakewordStatus(),
     },
   });
@@ -950,9 +982,12 @@ app.post('/api/auth/ephemeral-token', async (req, res) => {
 
 // Gemini 4 Background Agents & Direct Query
 app.get('/api/agents', (req, res) => {
+  const compact = req.query.compact === '1' || req.query.compact === 'true';
+  const limitRaw = Number(req.query.limit);
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(40, Math.floor(limitRaw)) : undefined;
   res.json({
     success: true,
-    agents: listAgents(),
+    agents: listAgents({ compact, limit }),
     models: GEMINI4_MODELS,
   });
 });

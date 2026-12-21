@@ -48,18 +48,28 @@ Item {
   property real smoothedLevel: 0.0
   property bool eyeBlink: false
   property bool gesturePhase: false
+  readonly property bool shouldAnimate: root.active && (root.speaking || root.listening || root.thinking || root.connected || root.smoothedLevel > 0.01)
 
   implicitWidth: coreSize + 10
   implicitHeight: coreSize + 10
 
+  onShouldAnimateChanged: {
+    if (!shouldAnimate) {
+      root.smoothedLevel = 0.0
+      waveCanvas.requestPaint()
+    }
+  }
+  onVisualStateChanged: waveCanvas.requestPaint()
+  onConnectedChanged: waveCanvas.requestPaint()
+
   Timer {
     id: animTimer
-    interval: 30
+    interval: 45
     repeat: true
-    running: root.active
+    running: root.shouldAnimate
     onTriggered: {
-      root.smoothedLevel += (Math.min(1.0, Math.max(0.0, root.audioLevel)) - root.smoothedLevel) * 0.28
-      root.phaseTick += root.speaking ? 0.24 : (root.listening ? 0.16 : 0.08)
+      root.smoothedLevel += (Math.min(1.0, Math.max(0.0, root.audioLevel)) - root.smoothedLevel) * 0.34
+      root.phaseTick += root.speaking ? 0.32 : (root.listening ? 0.22 : 0.11)
       waveCanvas.requestPaint()
     }
   }
@@ -67,7 +77,7 @@ Item {
   Timer {
     interval: 4200
     repeat: true
-    running: root.visible
+    running: root.active && root.visible
     onTriggered: blinkTimer.restart()
   }
 
@@ -140,6 +150,24 @@ Item {
     height: root.coreSize + 12
     renderStrategy: Canvas.Cooperative
 
+    readonly property int waveSteps: 32
+    readonly property var stepAngles: {
+      var arr = []
+      for (var i = 0; i <= 32; i++) arr.push((i / 32) * Math.PI * 2)
+      return arr
+    }
+    readonly property var stepCos: {
+      var arr = []
+      for (var i = 0; i <= 32; i++) arr.push(Math.cos((i / 32) * Math.PI * 2))
+      return arr
+    }
+    readonly property var stepSin: {
+      var arr = []
+      for (var i = 0; i <= 32; i++) arr.push(Math.sin((i / 32) * Math.PI * 2))
+      return arr
+    }
+    Component.onCompleted: requestPaint()
+
     onPaint: {
       var ctx = getContext("2d")
       var w = width
@@ -153,30 +181,35 @@ Item {
         ? (0.38 + root.smoothedLevel * 0.65)
         : (root.listening ? (0.24 + root.smoothedLevel * 0.7) : (root.thinking ? 0.38 : 0.10))
 
-      var layers = [
-        { color: String(root.accent1), freq: 3.0, speed: 1.0, ph: 0.0, scale: 1.0 },
-        { color: String(root.accent2), freq: 4.0, speed: -0.8, ph: 2.1, scale: 0.82 },
-        { color: String(root.accent3), freq: 2.0, speed: 0.6, ph: 4.0, scale: 0.68 }
-      ]
+      var colors = [String(root.accent1), String(root.accent2), String(root.accent3)]
+      var freqs = [3.0, 4.0, 2.0]
+      var speeds = [1.0, -0.8, 0.6]
+      var phs = [0.0, 2.1, 4.0]
+      var scales = [1.0, 0.82, 0.68]
+      var steps = waveSteps
+      var ang = stepAngles
+      var cs = stepCos
+      var sn = stepSin
 
       ctx.globalAlpha = root.connected ? 0.78 : 0.25
-      for (var l = 0; l < layers.length; l++) {
-        var wave = layers[l]
+      ctx.lineWidth = 1.8
+      for (var l = 0; l < 3; l++) {
+        var freq = freqs[l]
+        var phase = root.phaseTick * speeds[l] + phs[l]
+        var phase2 = root.phaseTick * 0.45 * speeds[l]
+        var ampScale = (w * 0.06) * scales[l] * amp
         ctx.beginPath()
-        var steps = 40
         for (var i = 0; i <= steps; i++) {
-          var th = (i / steps) * Math.PI * 2
-          var harm = Math.sin(th * wave.freq + root.phaseTick * wave.speed + wave.ph) *
-                     Math.cos(th * 1.5 - root.phaseTick * 0.45 * wave.speed)
-          var r = baseR + harm * (w * 0.06) * wave.scale * amp
-          var x = cx + Math.cos(th) * r
-          var y = cy + Math.sin(th) * r
+          var th = ang[i]
+          var harm = Math.sin(th * freq + phase) * Math.cos(th * 1.5 - phase2)
+          var r = baseR + harm * ampScale
+          var x = cx + cs[i] * r
+          var y = cy + sn[i] * r
           if (i === 0) ctx.moveTo(x, y)
           else ctx.lineTo(x, y)
         }
         ctx.closePath()
-        ctx.strokeStyle = wave.color
-        ctx.lineWidth = 1.8
+        ctx.strokeStyle = colors[l]
         ctx.stroke()
       }
     }

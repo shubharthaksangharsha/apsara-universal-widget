@@ -91,7 +91,7 @@ Type=simple
 WorkingDirectory=$REPO_DIR/backend
 EnvironmentFile=-$STATE_DIR/env
 EnvironmentFile=-$REPO_DIR/backend/.env
-ExecStart=$NODE_BIN $REPO_DIR/backend/server.js
+ExecStart=$NODE_BIN --max-old-space-size=128 $REPO_DIR/backend/server.js
 Restart=on-failure
 RestartSec=3
 

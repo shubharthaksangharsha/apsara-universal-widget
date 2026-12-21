@@ -35,42 +35,90 @@ signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
 # ==================== HTTP / REST Helpers ====================
 
-def http_json(method: str, path: str, payload: dict | None = None, timeout: float = 8.0) -> dict:
-    conn = http.client.HTTPConnection(BACKEND_HOST, BACKEND_PORT, timeout=timeout)
-    try:
-        headers = {"Accept": "application/json"}
-        body = None
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
-            body = json.dumps(payload).encode("utf-8")
-        conn.request(method, path, body=body, headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", errors="replace")
-        try:
-            data = json.loads(raw)
-        except Exception:
-            data = {"raw": raw}
-        if isinstance(data, dict) and "statusCode" not in data:
-            data.setdefault("httpStatus", resp.status)
-        return data
-    except Exception as exc:
-        return {"success": False, "ok": False, "error": str(exc)}
-    finally:
+_http_tls = threading.local()
+
+
+def _get_http_conn() -> http.client.HTTPConnection:
+    conn = getattr(_http_tls, "conn", None)
+    if conn is None:
+        conn = http.client.HTTPConnection(BACKEND_HOST, BACKEND_PORT, timeout=8.0)
+        _http_tls.conn = conn
+    return conn
+
+
+def _reset_http_conn() -> None:
+    conn = getattr(_http_tls, "conn", None)
+    _http_tls.conn = None
+    if conn is not None:
         try:
             conn.close()
         except Exception:
             pass
 
 
+def http_json(method: str, path: str, payload: dict | None = None, timeout: float = 8.0) -> dict:
+    headers = {"Accept": "application/json", "Connection": "keep-alive"}
+    body = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode("utf-8")
+
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        conn = _get_http_conn()
+        conn.timeout = timeout
+        if conn.sock is not None:
+            try:
+                conn.sock.settimeout(timeout)
+            except Exception:
+                pass
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+            except Exception:
+                data = {"raw": raw}
+            if isinstance(data, dict) and "statusCode" not in data:
+                data.setdefault("httpStatus", resp.status)
+            return data
+        except (http.client.HTTPException, OSError) as exc:
+            last_exc = exc
+            _reset_http_conn()
+            if attempt == 0:
+                continue
+        except Exception as exc:
+            last_exc = exc
+            _reset_http_conn()
+            break
+    return {"success": False, "ok": False, "error": str(last_exc or "HTTP request failed")}
+
+
 # ==================== Minimal RFC 6455 WebSocket Client ====================
 
+def _xor_mask(data: bytes, mask: bytes) -> bytes:
+    n = len(data)
+    if not n:
+        return b""
+    repeats, rem = divmod(n, 4)
+    full_mask = mask * repeats + mask[:rem]
+    return (int.from_bytes(data, "little") ^ int.from_bytes(full_mask, "little")).to_bytes(n, "little")
+
+
 class SimpleWebSocket:
-    def __init__(self, host: str, port: int, path: str = "/"):
-        self.sock = socket.create_connection((host, port), timeout=10)
-        self.sock.settimeout(None)
+    def __init__(self, host: str, port: int, path: str = "/", timeout: float = 6.0):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(5.0)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         self._lock = threading.Lock()
         self.closed = False
         self._handshake(host, port, path)
+        # Keep finite socket timeout so recv/send wake up cleanly on close without risking stalls
+        self.sock.settimeout(5.0)
 
     def _handshake(self, host: str, port: int, path: str) -> None:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -102,7 +150,12 @@ class SimpleWebSocket:
     def _recv_exact(self, n: int) -> bytes:
         chunks = bytearray()
         while len(chunks) < n:
-            chunk = self.sock.recv(n - len(chunks))
+            if self.closed:
+                raise EOFError("WebSocket closed")
+            try:
+                chunk = self.sock.recv(n - len(chunks))
+            except TimeoutError:
+                continue
             if not chunk:
                 raise EOFError("WebSocket EOF")
             chunks.extend(chunk)
@@ -124,7 +177,7 @@ class SimpleWebSocket:
             mask_key = self._recv_exact(4) if masked else b""
             payload = self._recv_exact(length)
             if masked:
-                payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+                payload = _xor_mask(payload, mask_key)
 
             if opcode == 0x8:  # Close
                 self.close()
@@ -162,19 +215,29 @@ class SimpleWebSocket:
                 header.extend(struct.pack("!Q", n))
             mask = os.urandom(4)
             header.extend(mask)
-            masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            masked = _xor_mask(data, mask)
             self.sock.sendall(bytes(header) + masked)
 
     def send_json(self, obj: dict) -> None:
-        self._send_frame(0x1, json.dumps(obj).encode("utf-8"))
+        self._send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
 
     def close(self) -> None:
         if self.closed:
             return
         self.closed = True
+        acquired = self._lock.acquire(timeout=0.08)
         try:
-            with self._lock:
-                self.sock.sendall(struct.pack("!BB4s", 0x88, 0x80, os.urandom(4)))
+            if acquired:
+                try:
+                    self.sock.settimeout(0.15)
+                    self.sock.sendall(struct.pack("!BB4s", 0x88, 0x80, os.urandom(4)))
+                except Exception:
+                    pass
+        finally:
+            if acquired:
+                self._lock.release()
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
         except Exception:
             pass
         try:
@@ -193,7 +256,7 @@ def pcm16_rms_level(pcm_bytes: bytes) -> float:
     count = len(pcm_bytes) // 2
     if count == 0:
         return 0.0
-    samples = struct.unpack(f"<{count}h", pcm_bytes[: count * 2])
+    samples = memoryview(pcm_bytes)[: count * 2].cast("h")
     rms = math.sqrt(sum(s * s for s in samples) / count) / 32768.0
     return round(min(1.0, rms * 3.8), 3)
 
@@ -210,6 +273,7 @@ class ApsaraDaemon:
     def __init__(self):
         self.running = True
         self.voice_active = False
+        self.ui_open = False
         self.muted = False
         self.screen_sharing = False
         self.screen_resolution = "1920x1080"
@@ -217,9 +281,12 @@ class ApsaraDaemon:
         self.ws: SimpleWebSocket | None = None
         self.rec_proc: subprocess.Popen | None = None
         self.play_proc: subprocess.Popen | None = None
+        self.state_lock = threading.Lock()
+        self.aec_lock = threading.Lock()
         self.play_lock = threading.Lock()
-        self.play_queue: deque[tuple[int, bytes]] = deque()
+        self.play_queue: deque[tuple[int, bytes]] = deque(maxlen=400)
         self.play_event = threading.Event()
+        self.poll_wake = threading.Event()
         self.play_gen = 0
         self.is_playing_audio = False
         self.aec_module_id: str | None = None
@@ -232,6 +299,9 @@ class ApsaraDaemon:
         self.pending_wake_greeting = False
         self.interaction_in_progress = False
         self._agent_sig: dict[str, tuple] = {}
+        self._mon_cache_ts = 0.0
+        self._mon_cache_name: str | None = None
+        self._mon_cache_scale: str | None = None
 
     @staticmethod
     def _agent_signature(ag: dict | None) -> tuple:
@@ -239,10 +309,35 @@ class ApsaraDaemon:
             return ()
         return (
             ag.get("status"),
-            len(ag.get("thoughtSummary") or ""),
-            len(ag.get("outputText") or ""),
+            ag.get("thoughtLength") if isinstance(ag.get("thoughtLength"), int) else len(ag.get("thoughtSummary") or ""),
+            ag.get("outputLength") if isinstance(ag.get("outputLength"), int) else len(ag.get("outputText") or ""),
             ag.get("error") or "",
         )
+
+    @staticmethod
+    def _compact_agent(ag: dict | None) -> dict | None:
+        if not isinstance(ag, dict):
+            return ag
+        out = ag.get("outputText") or ""
+        th = ag.get("thoughtSummary") or ""
+        if len(out) <= 400 and len(th) <= 1800:
+            return ag
+        copy = dict(ag)
+        if len(out) > 400:
+            copy["outputText"] = out[:400]
+            copy.setdefault("outputLength", len(out))
+        if len(th) > 1800:
+            copy["thoughtSummary"] = th[-1800:]
+            copy.setdefault("thoughtLength", len(th))
+        return copy
+
+    def _prune_agent_sigs(self, agents_list: list) -> None:
+        keep = {ag["id"] for ag in agents_list if isinstance(ag, dict) and ag.get("id")}
+        for k in [k for k in self._agent_sig if k not in keep]:
+            self._agent_sig.pop(k, None)
+
+    def _spawn(self, target, *args) -> None:
+        threading.Thread(target=target, args=args, daemon=True).start()
 
     def _set_voice_active_flag(self, active: bool) -> None:
         try:
@@ -397,11 +492,11 @@ class ApsaraDaemon:
             self.speaking_until = max(self.speaking_until, time.monotonic() + 0.3)
             self.play_event.set()
 
-    def _playback_worker(self) -> None:
+    def _playback_worker(self, seq: int) -> None:
         next_frame_ts = 0.0
         active_gen = -1
         was_speaking = False
-        while self.voice_active:
+        while self.voice_active and self.session_seq == seq:
             item = None
             with self.play_lock:
                 if self.play_queue:
@@ -415,7 +510,7 @@ class ApsaraDaemon:
                 if was_speaking and now > self.speaking_until + 0.12:
                     was_speaking = False
                     emit({"event": "audio_level", "speaking": False, "level": 0.0})
-                    if self.voice_active:
+                    if self.voice_active and self.session_seq == seq:
                         emit({"event": "voice_state", "connected": True, "listening": True, "speaking": False, "statusText": "Listening..."})
                 self.play_event.wait(timeout=0.04)
                 continue
@@ -433,14 +528,14 @@ class ApsaraDaemon:
             ahead = next_frame_ts - now
             if ahead > 0.065:
                 end_sleep = now + (ahead - 0.045)
-                while self.voice_active and self.play_gen == gen and time.monotonic() < end_sleep:
+                while self.voice_active and self.session_seq == seq and self.play_gen == gen and time.monotonic() < end_sleep:
                     time.sleep(0.012)
-                if not self.voice_active or self.play_gen != gen:
+                if not self.voice_active or self.session_seq != seq or self.play_gen != gen:
                     continue
 
             proc = None
             with self.play_lock:
-                if not self.voice_active or self.play_gen != gen:
+                if not self.voice_active or self.session_seq != seq or self.play_gen != gen:
                     continue
                 if not self.play_proc or self.play_proc.poll() is not None:
                     self.play_proc = self._start_playback()
@@ -470,70 +565,106 @@ class ApsaraDaemon:
                 emit({"event": "audio_level", "speaking": True, "level": lvl})
 
     def start_voice(self, wake_greeting: bool = False) -> None:
-        if self.voice_active:
+        with self.state_lock:
+            if self.voice_active:
+                return
+            self.voice_active = True
+            self.session_seq += 1
+            seq = self.session_seq
+            self.bye_turn_done.clear()
+            self.pending_wake_greeting = bool(wake_greeting)
+        self._set_voice_active_flag(True)
+        emit({"event": "voice_state", "connected": False, "connecting": True, "statusText": "Connecting..."})
+        self._spawn(self._connect_voice_worker, seq)
+
+    def _connect_voice_worker(self, seq: int) -> None:
+        health = http_json("GET", "/health", timeout=3.0)
+        if self.session_seq != seq or not self.voice_active:
             return
-        health = http_json("GET", "/health")
         if health.get("status") != "ok":
+            with self.state_lock:
+                if self.session_seq != seq:
+                    return
+                self.voice_active = False
+            self._set_voice_active_flag(False)
+            emit({"event": "voice_state", "connected": False, "connecting": False, "statusText": "Talk to Apsara"})
             emit({"event": "error", "message": "Backend offline on port 3000. Run apsara-widget backend-start"})
             return
 
-        self.voice_active = True
-        self.session_seq += 1
-        self.bye_turn_done.clear()
-        self.pending_wake_greeting = bool(wake_greeting)
-        self._set_voice_active_flag(True)
-        emit({"event": "voice_state", "connected": False, "connecting": True, "statusText": "Connecting..."})
-
         try:
-            self.ws = SimpleWebSocket(BACKEND_HOST, BACKEND_PORT, "/")
+            ws = SimpleWebSocket(BACKEND_HOST, BACKEND_PORT, "/", timeout=5.0)
         except Exception as exc:
-            self.voice_active = False
+            with self.state_lock:
+                if self.session_seq != seq:
+                    return
+                self.voice_active = False
             self._set_voice_active_flag(False)
             emit({"event": "voice_state", "connected": False, "connecting": False, "statusText": "Backend Error"})
             emit({"event": "error", "message": f"WebSocket connect failed: {exc}"})
             return
 
-        threading.Thread(target=self._playback_worker, daemon=True).start()
-        threading.Thread(target=self._ws_read_loop, daemon=True).start()
-        threading.Thread(target=self._mic_loop, daemon=True).start()
-        threading.Thread(target=self._screen_loop, daemon=True).start()
+        with self.state_lock:
+            if self.session_seq != seq or not self.voice_active:
+                ws.close()
+                return
+            self.ws = ws
 
-    def stop_voice(self) -> None:
-        self.voice_active = False
-        self.session_seq += 1
-        self.screen_sharing = False
-        self.pending_wake_greeting = False
-        self.interaction_in_progress = False
-        self._set_voice_active_flag(False)
-        if self.ws:
-            self.ws.close()
+        self._spawn(self._playback_worker, seq)
+        self._spawn(self._ws_read_loop, seq, ws)
+        self._spawn(self._mic_loop, seq, ws)
+        self._spawn(self._screen_loop, seq, ws)
+
+    def stop_voice(self, sync: bool = False) -> None:
+        with self.state_lock:
+            was_active = self.voice_active or self.ws is not None or self.rec_proc is not None or self.play_proc is not None
+            self.voice_active = False
+            self.session_seq += 1
+            self.screen_sharing = False
+            self.pending_wake_greeting = False
+            self.interaction_in_progress = False
+            ws = self.ws
             self.ws = None
-        if self.rec_proc:
-            try:
-                self.rec_proc.terminate()
-                self.rec_proc.wait(timeout=0.6)
-            except Exception:
-                try:
-                    self.rec_proc.kill()
-                except Exception:
-                    pass
+            rec = self.rec_proc
             self.rec_proc = None
-        self._stop_playback()
-        self._cleanup_aec()
-        emit({
-            "event": "voice_state",
-            "connected": False,
-            "connecting": False,
-            "listening": False,
-            "speaking": False,
-            "statusText": "Talk to Apsara",
-        })
-        emit({"event": "audio_level", "speaking": False, "level": 0.0})
 
-    def _ws_read_loop(self) -> None:
+        self._set_voice_active_flag(False)
+        if was_active:
+            emit({
+                "event": "voice_state",
+                "connected": False,
+                "connecting": False,
+                "listening": False,
+                "speaking": False,
+                "statusText": "Talk to Apsara",
+            })
+            emit({"event": "audio_level", "speaking": False, "level": 0.0})
+        self.poll_wake.set()
+
+        def _teardown() -> None:
+            if ws:
+                ws.close()
+            if rec:
+                try:
+                    rec.terminate()
+                    rec.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        rec.kill()
+                    except Exception:
+                        pass
+            self._stop_playback()
+            with self.aec_lock:
+                self._cleanup_aec()
+
+        if sync:
+            _teardown()
+        elif was_active:
+            self._spawn(_teardown)
+
+    def _ws_read_loop(self, seq: int, ws: SimpleWebSocket) -> None:
         try:
-            while self.voice_active and self.ws:
-                raw = self.ws.recv_message()
+            while self.voice_active and self.session_seq == seq and not ws.closed:
+                raw = ws.recv_message()
                 if raw is None:
                     break
                 msg = json.loads(raw)
@@ -613,7 +744,7 @@ class ApsaraDaemon:
                     ag = msg.get("agent")
                     if isinstance(ag, dict) and ag.get("id"):
                         self._agent_sig[ag["id"]] = self._agent_signature(ag)
-                    emit({"event": "agent_update", "agent": ag})
+                    emit({"event": "agent_update", "agent": self._compact_agent(ag)})
 
                 elif mtype == "omarchy_theme":
                     emit({"event": "omarchy_theme", "theme": msg.get("theme")})
@@ -656,18 +787,25 @@ class ApsaraDaemon:
                 elif mtype == "error":
                     emit({"event": "error", "message": msg.get("error") or msg.get("message") or "Live error"})
         except Exception as exc:
-            if self.voice_active:
+            if self.voice_active and self.session_seq == seq:
                 emit({"event": "error", "message": str(exc)})
         finally:
-            if self.voice_active:
+            if self.voice_active and self.session_seq == seq:
                 self.stop_voice()
 
-    def _mic_loop(self) -> None:
+    def _mic_loop(self, seq: int, ws: SimpleWebSocket) -> None:
         if not shutil.which("parecord"):
             emit({"event": "error", "message": "parecord not found; install pipewire-pulse"})
             return
 
-        source_name = self._ensure_aec_source()
+        with self.aec_lock:
+            if not self.voice_active or self.session_seq != seq:
+                return
+            source_name = self._ensure_aec_source()
+            if not self.voice_active or self.session_seq != seq:
+                self._cleanup_aec()
+                return
+
         cmd = [
             "parecord",
             "--format=s16le",
@@ -679,49 +817,83 @@ class ApsaraDaemon:
         if source_name:
             cmd.extend(["--device", source_name])
 
+        rec = None
         try:
-            self.rec_proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
+            with self.state_lock:
+                if not self.voice_active or self.session_seq != seq:
+                    return
+                rec = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+                self.rec_proc = rec
             chunk_bytes = 1024  # 32ms @ 16kHz 16-bit mono
-            while self.voice_active and self.rec_proc and self.rec_proc.stdout:
-                data = self.rec_proc.stdout.read(chunk_bytes)
+            while self.voice_active and self.session_seq == seq and rec.stdout:
+                data = rec.stdout.read(chunk_bytes)
                 if not data:
                     break
                 if self.muted:
                     continue
-                if self.ws and not self.ws.closed:
+                if not ws.closed:
                     b64 = base64.b64encode(data).decode("ascii")
-                    self.ws.send_json({"type": "audio", "data": b64})
+                    ws.send_json({"type": "audio", "data": b64})
                 now = time.monotonic()
                 if now > self.speaking_until and now - self.last_mic_emit > 0.06:
                     self.last_mic_emit = now
                     emit({"event": "audio_level", "speaking": False, "level": pcm16_rms_level(data)})
         except Exception:
             pass
+        finally:
+            if rec and rec.poll() is None:
+                try:
+                    rec.terminate()
+                except Exception:
+                    pass
 
-    def _screen_loop(self) -> None:
+    def _focused_monitor_params(self) -> tuple[str | None, str | None]:
+        now = time.monotonic()
+        if now - self._mon_cache_ts < 3.0:
+            return self._mon_cache_name, self._mon_cache_scale
+        name: str | None = None
+        scale_arg: str | None = None
+        try:
+            mon_raw = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=0.6)
+            mons = json.loads(mon_raw)
+            focused = next((m for m in mons if m.get("focused")), None)
+            if focused:
+                name = focused.get("name") or None
+                w = float(focused.get("width") or 0)
+                mon_scale = float(focused.get("scale") or 1.0) or 1.0
+                logical_w = w / mon_scale
+                # Cap vision capture at ~1280px logical width to cut grim/base64/WS overhead cleanly
+                if logical_w > 1440.0:
+                    factor = max(0.35, min(1.0, 1280.0 / logical_w))
+                    scale_arg = f"{factor:.3f}"
+        except Exception:
+            pass
+        self._mon_cache_ts = now
+        self._mon_cache_name = name
+        self._mon_cache_scale = scale_arg
+        return name, scale_arg
+
+    def _screen_loop(self, seq: int, ws: SimpleWebSocket) -> None:
         """Stream active monitor continuously at 1 FPS so Gemini 4 Live Proactive Video evaluates screen changes natively."""
         if not shutil.which("grim"):
             return
-        while self.voice_active:
-            if self.screen_sharing and self.ws and not self.ws.closed:
+        while self.voice_active and self.session_seq == seq:
+            if self.screen_sharing and not ws.closed:
                 try:
-                    cmd = ["grim", "-t", "jpeg", "-q", "72"]
-                    try:
-                        mon_raw = subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=0.6)
-                        mons = json.loads(mon_raw)
-                        focused = next((m for m in mons if m.get("focused")), None)
-                        if focused and focused.get("name"):
-                            cmd.extend(["-o", focused["name"]])
-                    except Exception:
-                        pass
+                    cmd = ["grim", "-t", "jpeg", "-q", "68"]
+                    mon_name, mon_scale = self._focused_monitor_params()
+                    if mon_scale:
+                        cmd.extend(["-s", mon_scale])
+                    if mon_name:
+                        cmd.extend(["-o", mon_name])
                     cmd.append("-")
                     img = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=2.0)
-                    if img and self.ws and not self.ws.closed:
-                        self.ws.send_json({
+                    if img and self.voice_active and self.session_seq == seq and not ws.closed:
+                        ws.send_json({
                             "type": "video",
                             "data": base64.b64encode(img).decode("ascii"),
                             "mimeType": "image/jpeg",
@@ -733,23 +905,37 @@ class ApsaraDaemon:
                 time.sleep(0.35)
 
     def refresh_snapshot(self) -> None:
-        health = http_json("GET", "/health")
-        live = http_json("GET", "/api/live/config")
-        agents = http_json("GET", "/api/agents")
-        tools = http_json("GET", "/api/tools")
-        wakeword = http_json("GET", "/api/wakeword")
-        agents_list = agents.get("agents", []) if agents.get("success") else []
+        snap = http_json("GET", "/api/snapshot?compact=1&limit=20", timeout=5.0)
+        if snap.get("success") and isinstance(snap.get("health"), dict):
+            health = snap["health"]
+            live_cfg = snap.get("live")
+            agents_list = snap.get("agents") or []
+            tools_list = snap.get("tools") or []
+            wakeword_cfg = snap.get("wakeword")
+        else:
+            health = http_json("GET", "/health", timeout=4.0)
+            live = http_json("GET", "/api/live/config", timeout=4.0)
+            agents = http_json("GET", "/api/agents?compact=1&limit=20", timeout=4.0)
+            tools = http_json("GET", "/api/tools", timeout=4.0)
+            wakeword = http_json("GET", "/api/wakeword", timeout=4.0)
+            live_cfg = live if live.get("success") else None
+            agents_list = agents.get("agents", []) if agents.get("success") else []
+            tools_list = tools.get("tools", []) if tools.get("success") else []
+            wakeword_cfg = wakeword if wakeword.get("success") else None
+
+        agents_list = [self._compact_agent(ag) for ag in agents_list if isinstance(ag, dict)]
         for ag in agents_list:
-            if isinstance(ag, dict) and ag.get("id"):
+            if ag.get("id"):
                 self._agent_sig[ag["id"]] = self._agent_signature(ag)
+        self._prune_agent_sigs(agents_list)
         emit({
             "event": "snapshot",
             "backendOnline": health.get("status") == "ok",
             "health": health,
-            "live": live if live.get("success") else None,
+            "live": live_cfg,
             "agents": agents_list,
-            "tools": tools.get("tools", []) if tools.get("success") else [],
-            "wakeword": wakeword if wakeword.get("success") else None,
+            "tools": tools_list,
+            "wakeword": wakeword_cfg,
         })
 
     def handle_command(self, msg: dict) -> None:
@@ -758,10 +944,14 @@ class ApsaraDaemon:
             self.start_voice(wake_greeting=bool(msg.get("wakeGreeting")))
         elif cmd == "stop_voice":
             self.stop_voice()
+        elif cmd == "set_ui_open":
+            self.ui_open = bool(msg.get("open"))
+            self.poll_wake.set()
         elif cmd == "set_muted":
             self.muted = bool(msg.get("muted"))
-            if self.muted and self.ws and not self.ws.closed:
-                self.ws.send_json({"type": "audio_stream_end"})
+            ws = self.ws
+            if self.muted and ws and not ws.closed:
+                self._spawn(ws.send_json, {"type": "audio_stream_end"})
             emit({"event": "muted_state", "muted": self.muted})
         elif cmd == "toggle_screen":
             self.screen_sharing = bool(msg.get("enabled", not self.screen_sharing))
@@ -771,8 +961,9 @@ class ApsaraDaemon:
             if not text:
                 return
             emit({"event": "activity", "role": "user", "badge": "YOU", "text": text})
-            if self.ws and not self.ws.closed:
-                self.ws.send_json({"type": "text", "text": text})
+            ws = self.ws
+            if ws and not ws.closed:
+                self._spawn(ws.send_json, {"type": "text", "text": text})
             else:
                 def _ask():
                     emit({"event": "interaction_status", "status": "THINKING"})
@@ -785,19 +976,29 @@ class ApsaraDaemon:
                         emit({"event": "activity", "role": "assistant", "badge": res.get("model", "G4"), "text": res["outputText"]})
                     else:
                         emit({"event": "error", "message": res.get("error", "Ask failed")})
-                threading.Thread(target=_ask, daemon=True).start()
+                self._spawn(_ask)
         elif cmd == "ptt_start":
-            if self.ws and not self.ws.closed:
-                self.ws.send_json({"type": "activity_start"})
+            ws = self.ws
+            if ws and not ws.closed:
+                self._spawn(ws.send_json, {"type": "activity_start"})
         elif cmd == "ptt_end":
-            if self.ws and not self.ws.closed:
-                self.ws.send_json({"type": "activity_end"})
+            ws = self.ws
+            if ws and not ws.closed:
+                self._spawn(ws.send_json, {"type": "activity_end"})
         elif cmd == "set_live_config":
             patch = msg.get("config") or {}
-            res = http_json("POST", "/api/live/config", patch)
-            if self.ws and not self.ws.closed:
-                self.ws.send_json({"type": "set_live_config", "config": patch, "reconnect": msg.get("reconnect", True)})
-            emit({"event": "live_config", "config": res.get("config")})
+            reconnect = msg.get("reconnect", True)
+            def _update_live():
+                res = http_json("POST", "/api/live/config", patch)
+                ws = self.ws
+                if ws and not ws.closed:
+                    try:
+                        ws.send_json({"type": "set_live_config", "config": patch, "reconnect": reconnect})
+                    except Exception:
+                        pass
+                if res.get("success") and res.get("config"):
+                    emit({"event": "live_config", "config": res.get("config")})
+            self._spawn(_update_live)
         elif cmd == "run_agent":
             def _launch():
                 payload = {
@@ -812,70 +1013,85 @@ class ApsaraDaemon:
                     ag = res["agent"]
                     if ag.get("id"):
                         self._agent_sig[ag["id"]] = self._agent_signature(ag)
-                    emit({"event": "agent_update", "agent": ag})
+                    emit({"event": "agent_update", "agent": self._compact_agent(ag)})
+                    self.poll_wake.set()
                 elif res.get("error"):
                     emit({"event": "error", "message": res["error"]})
-            threading.Thread(target=_launch, daemon=True).start()
+            self._spawn(_launch)
         elif cmd == "cancel_agent":
             tid = msg.get("taskId")
             if tid:
-                res = http_json("POST", f"/api/agents/{urllib.parse.quote(str(tid))}/cancel", {})
-                if res.get("success") and res.get("agent"):
-                    emit({"event": "agent_update", "agent": res["agent"]})
+                def _cancel():
+                    res = http_json("POST", f"/api/agents/{urllib.parse.quote(str(tid))}/cancel", {})
+                    if res.get("success") and res.get("agent"):
+                        emit({"event": "agent_update", "agent": self._compact_agent(res["agent"])})
+                self._spawn(_cancel)
         elif cmd == "update_tool":
-            res = http_json("POST", "/api/tools/update", {"tools": msg.get("tools") or {}})
-            if res.get("success"):
-                emit({"event": "tools_updated", "tools": res.get("tools", [])})
+            tools_patch = msg.get("tools") or {}
+            def _upd_tools():
+                res = http_json("POST", "/api/tools/update", {"tools": tools_patch})
+                if res.get("success"):
+                    emit({"event": "tools_updated", "tools": res.get("tools", [])})
+            self._spawn(_upd_tools)
         elif cmd == "set_wakeword":
             patch = msg.get("config") or {}
-            res = http_json("POST", "/api/wakeword", patch)
-            if res.get("success"):
-                emit({
-                    "event": "wakeword_config",
-                    "config": res.get("config"),
-                    "sounds": res.get("sounds"),
-                    "status": res.get("status"),
-                })
+            def _upd_wake():
+                res = http_json("POST", "/api/wakeword", patch)
+                if res.get("success"):
+                    emit({
+                        "event": "wakeword_config",
+                        "config": res.get("config"),
+                        "sounds": res.get("sounds"),
+                        "status": res.get("status"),
+                    })
+            self._spawn(_upd_wake)
         elif cmd == "preview_wakeword_sound":
             sound = msg.get("sound")
-            threading.Thread(
-                target=lambda: http_json("POST", "/api/wakeword/preview", {"sound": sound} if sound else {}),
-                daemon=True,
-            ).start()
+            self._spawn(lambda: http_json("POST", "/api/wakeword/preview", {"sound": sound} if sound else {}))
         elif cmd == "refresh_state":
-            threading.Thread(target=self.refresh_snapshot, daemon=True).start()
+            self._spawn(self.refresh_snapshot)
 
     def run(self) -> None:
-        threading.Thread(target=self.refresh_snapshot, daemon=True).start()
-        # Periodic diff poll for background agent status & thoughtSummary updates even when voice isn't open
+        emit({"event": "ready"})
+        self._spawn(self.refresh_snapshot)
+        # Periodic diff poll only while UI is open or background agents are active
         def _poll():
             has_active_agent = False
+            offline_streak = 0
             while self.running:
-                time.sleep(0.6 if has_active_agent else 2.5)
-                if not self.voice_active:
-                    agents = http_json("GET", "/api/agents", timeout=2.0)
-                    if agents.get("success"):
-                        agents_list = agents.get("agents", [])
-                        has_active_agent = any(
-                            isinstance(a, dict) and a.get("status") in ("queued", "in_progress")
-                            for a in agents_list
-                        )
-                        changed = False
-                        # Emit oldest-changed first or preserve list order? Reverse so new items emit updates cleanly
-                        for ag in reversed(agents_list):
-                            if not isinstance(ag, dict) or not ag.get("id"):
-                                continue
-                            aid = ag["id"]
-                            sig = self._agent_signature(ag)
-                            if self._agent_sig.get(aid) != sig:
-                                self._agent_sig[aid] = sig
-                                changed = True
-                                emit({"event": "agent_update", "agent": ag})
-                        if changed:
-                            emit({"event": "agents_snapshot", "agents": agents_list})
+                if self.voice_active or (not self.ui_open and not has_active_agent):
+                    self.poll_wake.wait(timeout=10.0)
+                    self.poll_wake.clear()
+                    continue
+                wait_s = 0.7 if has_active_agent else (5.0 if offline_streak >= 2 else 2.5)
+                if self.poll_wake.wait(timeout=wait_s):
+                    self.poll_wake.clear()
+                if not self.running:
+                    break
+                if self.voice_active or (not self.ui_open and not has_active_agent):
+                    continue
+                agents = http_json("GET", "/api/agents?compact=1&limit=20", timeout=2.0)
+                if agents.get("success"):
+                    offline_streak = 0
+                    agents_list = [self._compact_agent(ag) for ag in agents.get("agents", []) if isinstance(ag, dict)]
+                    has_active_agent = any(a.get("status") in ("queued", "in_progress") for a in agents_list)
+                    changed = False
+                    for ag in reversed(agents_list):
+                        aid = ag.get("id")
+                        if not aid:
+                            continue
+                        sig = self._agent_signature(ag)
+                        if self._agent_sig.get(aid) != sig:
+                            self._agent_sig[aid] = sig
+                            changed = True
+                            emit({"event": "agent_update", "agent": ag})
+                    self._prune_agent_sigs(agents_list)
+                    if changed:
+                        emit({"event": "agents_snapshot", "agents": agents_list})
                 else:
+                    offline_streak = min(offline_streak + 1, 5)
                     has_active_agent = False
-        threading.Thread(target=_poll, daemon=True).start()
+        self._spawn(_poll)
 
         try:
             for line in sys.stdin:
@@ -889,7 +1105,8 @@ class ApsaraDaemon:
                     emit({"event": "error", "message": f"Bad daemon command: {exc}"})
         finally:
             self.running = False
-            self.stop_voice()
+            self.poll_wake.set()
+            self.stop_voice(sync=True)
 
 
 # ==================== Headless JSON CLI (`api`) ====================

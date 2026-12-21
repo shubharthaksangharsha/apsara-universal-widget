@@ -30,6 +30,7 @@ const {
   liveModelCapabilities,
   getLiveFallbackChain,
   resolveGeminiApiKey,
+  getCachedGenAIClient,
 } = require('./models');
 
 const START_SENSITIVITY_MAP = {
@@ -118,9 +119,9 @@ async function createEphemeralToken({
     throw new Error('GEMINI_API_KEY is not configured');
   }
 
-  const ai = new GoogleGenAI({
+  const ai = getCachedGenAIClient(GoogleGenAI, {
     apiKey,
-    httpOptions: { apiVersion: 'v1beta' },
+    apiVersion: 'v1beta',
   });
 
   const now = Date.now();
@@ -481,9 +482,9 @@ class LiveSessionManager {
     this.connecting = true;
     this._clearGoAwayTimer();
 
-    const ai = new GoogleGenAI({
+    const ai = getCachedGenAIClient(GoogleGenAI, {
       apiKey,
-      httpOptions: { apiVersion: 'v1beta' },
+      apiVersion: 'v1beta',
     });
 
     const chain = getLiveFallbackChain(this.config.model);
@@ -589,7 +590,7 @@ class LiveSessionManager {
     if (!apiKey) return;
 
     this.connecting = true;
-    const ai = new GoogleGenAI({ apiKey, httpOptions: { apiVersion: 'v1beta' } });
+    const ai = getCachedGenAIClient(GoogleGenAI, { apiKey, apiVersion: 'v1beta' });
 
     try {
       await this._attemptConnectSingle(ai, targetModel, savedHandle);
@@ -690,6 +691,9 @@ class LiveSessionManager {
       } else {
         this.inputTranscriptBuf += chunk;
       }
+      if (this.inputTranscriptBuf.length > 8192) {
+        this.inputTranscriptBuf = this.inputTranscriptBuf.slice(-4096);
+      }
       this.emit({
         type: 'transcript',
         role: 'user',
@@ -706,6 +710,9 @@ class LiveSessionManager {
         this.outputTranscriptBuf = chunk;
       } else {
         this.outputTranscriptBuf += chunk;
+      }
+      if (this.outputTranscriptBuf.length > 8192) {
+        this.outputTranscriptBuf = this.outputTranscriptBuf.slice(-4096);
       }
       this.emit({
         type: 'transcript',
@@ -730,6 +737,9 @@ class LiveSessionManager {
             this.thoughtBuf = tChunk;
           } else {
             this.thoughtBuf += tChunk;
+          }
+          if (this.thoughtBuf.length > 8192) {
+            this.thoughtBuf = this.thoughtBuf.slice(-4096);
           }
           this.emit({
             type: 'thought',
@@ -938,6 +948,10 @@ class LiveSessionManager {
     this.session = null;
     this.setupCompleted = false;
     this.activeModel = null;
+    this.inputTranscriptBuf = '';
+    this.outputTranscriptBuf = '';
+    this.thoughtBuf = '';
+    this.cancelledCallIds.clear();
     this.emit({ type: 'disconnected', reason: 'user_stopped' });
   }
 }

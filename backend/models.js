@@ -158,12 +158,19 @@ function getLiveFallbackChain(requestedModel = DEFAULT_LIVE_MODEL) {
   return [...new Set(baseOrder.filter(Boolean))];
 }
 
+const resolvedKeyCache = new Map();
+const cachedGenAIClients = new Map();
+
 /**
- * Load GEMINI_API_KEY from environment or standard local Omarchy/Apsara files.
+ * Load GEMINI_API_KEY from environment or standard local Omarchy/Apsara files (cached per process).
  */
 function resolveGeminiApiKey(envVarName = 'GEMINI_API_KEY') {
   const direct = process.env[envVarName] || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   if (direct && !direct.includes('your_')) return direct.trim();
+
+  if (resolvedKeyCache.has(envVarName)) {
+    return resolvedKeyCache.get(envVarName);
+  }
 
   const candidateFiles = [
     path.join(__dirname, '.env'),
@@ -183,6 +190,7 @@ function resolveGeminiApiKey(envVarName = 'GEMINI_API_KEY') {
         const key = match[1];
         const val = match[2].replace(/^['"]|['"]$/g, '').trim();
         if ((key === envVarName || key === 'GEMINI_API_KEY' || key === 'GOOGLE_API_KEY') && val && !val.includes('your_')) {
+          resolvedKeyCache.set(envVarName, val);
           return val;
         }
       }
@@ -191,6 +199,28 @@ function resolveGeminiApiKey(envVarName = 'GEMINI_API_KEY') {
     }
   }
   return '';
+}
+
+/**
+ * Reuse a cached GoogleGenAI client instance per (apiKey, apiVersion) pair so sockets and SDK metadata aren't rebuilt on every call.
+ */
+function getCachedGenAIClient(GoogleGenAI, { apiKey, apiVersion } = {}) {
+  const key = apiKey || resolveGeminiApiKey();
+  if (!key) {
+    throw new Error('GEMINI_API_KEY is not configured');
+  }
+  const cacheKey = `${key}::${apiVersion || 'default'}`;
+  let client = cachedGenAIClients.get(cacheKey);
+  if (!client) {
+    if (cachedGenAIClients.size >= 4) {
+      cachedGenAIClients.clear();
+    }
+    client = new GoogleGenAI(
+      apiVersion ? { apiKey: key, httpOptions: { apiVersion } } : { apiKey: key }
+    );
+    cachedGenAIClients.set(cacheKey, client);
+  }
+  return client;
 }
 
 module.exports = {
@@ -206,4 +236,5 @@ module.exports = {
   liveModelCapabilities,
   getLiveFallbackChain,
   resolveGeminiApiKey,
+  getCachedGenAIClient,
 };

@@ -82,6 +82,10 @@ Item {
   property var _agentThoughtLen: ({})
   property var _agentTerminalShown: ({})
   property string selectedAgentModel: "gemini-4-hydrogen"
+  property var _pendingCtl: []
+  property bool _ctlReady: false
+
+  signal transcriptUpdated()
 
   readonly property int runningAgentCount: {
     var c = 0
@@ -92,9 +96,53 @@ Item {
     return c
   }
 
+  readonly property bool daemonNeeded: root.opened || root.voiceConnected || root.voiceConnecting || root.runningAgentCount > 0 || root.thinkingActive
+
+  onDaemonNeededChanged: {
+    if (daemonNeeded) {
+      ctlIdleTimer.stop()
+    } else if (ctlProc.running) {
+      ctlIdleTimer.restart()
+    }
+  }
+
+  function flushPendingCtl() {
+    root._ctlReady = true
+    ctlFlushTimer.stop()
+    if (root._pendingCtl.length > 0 && ctlProc.running) {
+      var queued = root._pendingCtl
+      root._pendingCtl = []
+      for (var i = 0; i < queued.length; i++) {
+        ctlProc.write(queued[i])
+      }
+    }
+  }
+
+  function pruneAgentCaches(list) {
+    if (!Array.isArray(list)) return
+    var keep = {}
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id) keep[list[i].id] = true
+    }
+    for (var tk in root._agentThoughtLen) {
+      if (!keep[tk]) delete root._agentThoughtLen[tk]
+    }
+    for (var dk in root._agentTerminalShown) {
+      if (!keep[dk]) delete root._agentTerminalShown[dk]
+    }
+  }
+
   function open(payloadJson) {
+    panelUnloadTimer.stop()
     root.opened = true
-    sendCtl({ cmd: "refresh_state" })
+    var alreadyRunning = ctlProc.running
+    sendCtl({ cmd: "set_ui_open", open: true })
+    if (alreadyRunning) {
+      sendCtl({ cmd: "refresh_state" })
+    }
+    if (root.showTranscriptCard && transcriptModel.count > 0) {
+      activityHideTimer.restart()
+    }
     if (payloadJson && String(payloadJson).trim() !== "") {
       try {
         var payload = JSON.parse(payloadJson)
@@ -120,6 +168,11 @@ Item {
     root.opened = false
     root.showDrawer = false
     root.showTextBar = false
+    activityHideTimer.stop()
+    panelUnloadTimer.restart()
+    if (ctlProc.running) {
+      sendCtl({ cmd: "set_ui_open", open: false })
+    }
   }
 
   function dismiss() {
@@ -132,8 +185,20 @@ Item {
   }
 
   function sendCtl(obj) {
-    if (!ctlProc.running) ctlProc.running = true
-    ctlProc.write(JSON.stringify(obj) + "\n")
+    var line = JSON.stringify(obj) + "\n"
+    if (!ctlProc.running) {
+      root._ctlReady = false
+      root._pendingCtl.push(line)
+      ctlProc.running = true
+      ctlFlushTimer.restart()
+      return
+    }
+    if (!root._ctlReady) {
+      root._pendingCtl.push(line)
+      if (!ctlFlushTimer.running) ctlFlushTimer.restart()
+      return
+    }
+    ctlProc.write(line)
   }
 
   function toggleVoice() {
@@ -182,7 +247,7 @@ Item {
     if (root.transcriptPinned) {
       Qt.callLater(root.scrollTranscriptToBottom)
     }
-    activityHideTimer.restart()
+    if (root.opened) activityHideTimer.restart()
   }
 
   function finishStreamingTurn() {
@@ -191,7 +256,7 @@ Item {
     if (transcriptModel.count > 0) {
       transcriptModel.setProperty(transcriptModel.count - 1, "streaming", false)
     }
-    activityHideTimer.restart()
+    if (root.opened) activityHideTimer.restart()
   }
 
   function clearTranscript() {
@@ -206,11 +271,7 @@ Item {
   }
 
   function scrollTranscriptToBottom() {
-    if (typeof transcriptFlick === "undefined") return
-    var maxY = Math.max(0, transcriptFlick.contentHeight - transcriptFlick.height)
-    root._programmaticScroll = true
-    transcriptFlick.contentY = maxY
-    root._programmaticScroll = false
+    root.transcriptUpdated()
   }
 
   function handleCtlLine(line) {
@@ -223,7 +284,12 @@ Item {
     }
 
     var ev = msg.event
+    if (ev === "ready") {
+      root.flushPendingCtl()
+      return
+    }
     if (ev === "snapshot") {
+      root.flushPendingCtl()
       root.backendOnline = Boolean(msg.backendOnline)
       if (msg.live) {
         if (msg.live.config) {
@@ -239,7 +305,10 @@ Item {
         if (msg.live.models) root.liveModels = msg.live.models
         if (msg.live.voices) root.availableVoices = msg.live.voices
       }
-      if (msg.agents) root.agentsList = msg.agents
+      if (msg.agents) {
+        root.agentsList = msg.agents
+        root.pruneAgentCaches(msg.agents)
+      }
       if (msg.tools) root.toolsList = msg.tools
       if (msg.wakeword) {
         if (msg.wakeword.config) {
@@ -308,6 +377,7 @@ Item {
       root.pushTranscriptEvent(msg.role || "assistant", msg.badge || "", msg.text || "")
     } else if (ev === "agents_snapshot" && msg.agents) {
       root.agentsList = msg.agents
+      root.pruneAgentCaches(msg.agents)
       for (var k = 0; k < msg.agents.length; k++) {
         var ag = msg.agents[k]
         if (ag && (ag.status === "in_progress" || ag.status === "completed") && root.includeThoughts && ag.thoughtSummary) {
@@ -370,6 +440,7 @@ Item {
     interval: 26000
     repeat: false
     onTriggered: {
+      if (!root.opened) return
       if (root.transcriptExpanded || !root.transcriptPinned || root.transcriptHovered || root.voiceSpeaking || root.streamActive) {
         activityHideTimer.restart()
         return
@@ -381,11 +452,44 @@ Item {
   Process {
     id: ctlProc
     command: ["python3", root.ctlScriptPath, "daemon"]
-    running: true
+    running: false
     stdinEnabled: true
     stdout: SplitParser {
       onRead: (line) => root.handleCtlLine(line)
     }
+    onExited: {
+      root._ctlReady = false
+      root._pendingCtl = []
+      root.voiceConnected = false
+      root.voiceConnecting = false
+      root.voiceListening = false
+      root.voiceSpeaking = false
+    }
+  }
+
+  Timer {
+    id: ctlFlushTimer
+    interval: 350
+    repeat: false
+    onTriggered: root.flushPendingCtl()
+  }
+
+  Timer {
+    id: ctlIdleTimer
+    interval: 8000
+    repeat: false
+    onTriggered: {
+      if (!root.daemonNeeded && ctlProc.running) {
+        ctlProc.running = false
+        root._ctlReady = false
+      }
+    }
+  }
+
+  Timer {
+    id: panelUnloadTimer
+    interval: 5000
+    repeat: false
   }
 
   Process {
@@ -400,66 +504,78 @@ Item {
     id: backendRefreshTimer
     interval: 1200
     repeat: false
-    onTriggered: root.sendCtl({ cmd: "refresh_state" })
+    onTriggered: {
+      if (root.opened || ctlProc.running) root.sendCtl({ cmd: "refresh_state" })
+    }
   }
 
-  PanelWindow {
-    id: panel
-    visible: root.opened
-    color: "transparent"
-    WlrLayershell.namespace: "omarchy.apsara"
-    WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: root.showTextBar || root.showDrawer ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
-    exclusionMode: ExclusionMode.Ignore
+  Loader {
+    id: panelLoader
+    active: root.opened || panelUnloadTimer.running
+    sourceComponent: panelComponent
+  }
 
-    anchors {
-      bottom: true
-      right: true
-    }
-    margins {
-      bottom: Commons.Style.space(18)
-      right: Commons.Style.space(18)
-    }
+  Component {
+    id: panelComponent
 
-    implicitWidth: mainColumn.implicitWidth
-    implicitHeight: mainColumn.implicitHeight
+    PanelWindow {
+      id: panel
+      visible: root.opened
+      color: "transparent"
+      WlrLayershell.namespace: "omarchy.apsara"
+      WlrLayershell.layer: WlrLayer.Overlay
+      WlrLayershell.keyboardFocus: root.showTextBar || root.showDrawer ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+      exclusionMode: ExclusionMode.Ignore
 
-    Item {
-      id: focusCatcher
-      anchors.fill: parent
-      focus: root.opened
-      Keys.onEscapePressed: {
-        if (root.showDrawer) root.showDrawer = false
-        else if (root.showTextBar) root.showTextBar = false
-        else root.dismiss()
+      anchors {
+        bottom: true
+        right: true
       }
-    }
+      margins {
+        bottom: Commons.Style.space(18)
+        right: Commons.Style.space(18)
+      }
 
-    Column {
-      id: mainColumn
-      anchors.right: parent.right
-      anchors.bottom: parent.bottom
-      spacing: Commons.Style.space(8)
+      implicitWidth: mainColumn.implicitWidth
+      implicitHeight: mainColumn.implicitHeight
 
-      // 1. Expandable Upward Drawer (Live Settings / Gemini 4 Agents / Tools)
-      Rectangle {
-        visible: root.showDrawer
-        anchors.right: parent.right
-        width: Commons.Style.space(410)
-        height: Commons.Style.space(390)
-        radius: root.panelRadius
-        color: root.surfaceBg
-        border.width: 1
-        border.color: root.surfaceBorder
-
-        opacity: visible ? 1 : 0
-        Behavior on opacity {
-          NumberAnimation {
-            duration: Commons.Style.duration(160)
-            easing.type: Easing.BezierSpline
-            easing.bezierCurve: Commons.Style.easeOut
-          }
+      Item {
+        id: focusCatcher
+        anchors.fill: parent
+        focus: root.opened
+        Keys.onEscapePressed: {
+          if (root.showDrawer) root.showDrawer = false
+          else if (root.showTextBar) root.showTextBar = false
+          else root.dismiss()
         }
+      }
+
+      Column {
+        id: mainColumn
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        spacing: Commons.Style.space(8)
+
+        // 1. Expandable Upward Drawer (Lazy-loaded only when open)
+        Loader {
+          id: drawerLoader
+          active: root.showDrawer
+          visible: active
+          anchors.right: parent.right
+          sourceComponent: drawerComponent
+        }
+
+        Component {
+          id: drawerComponent
+          Rectangle {
+            width: Commons.Style.space(410)
+            height: Commons.Style.space(390)
+            implicitWidth: Commons.Style.space(410)
+            implicitHeight: Commons.Style.space(390)
+            radius: root.panelRadius
+            color: root.surfaceBg
+            border.width: 1
+            border.color: root.surfaceBorder
 
         ColumnLayout {
           anchors.fill: parent
@@ -1215,17 +1331,28 @@ Item {
             }
           }
         }
+          }
       }
 
-      // 2. OpenGrokBot-style Auto-Scrolling Transcript Card with Automatic Chip
-      Rectangle {
-        id: transcriptCard
-        visible: root.showTranscriptCard && transcriptModel.count > 0
+      // 2. OpenGrokBot-style Auto-Scrolling Transcript Card (Lazy-loaded only when shown)
+      Loader {
+        id: transcriptLoader
+        active: root.showTranscriptCard && transcriptModel.count > 0
+        visible: active
         anchors.right: parent.right
-        width: Commons.Style.space(420)
-        readonly property real maxBodyH: root.transcriptExpanded ? Commons.Style.space(310) : Commons.Style.space(165)
-        height: Math.min(maxBodyH, Math.max(Commons.Style.space(66), transcriptCol.implicitHeight + Commons.Style.space(42)))
-        radius: root.panelRadius
+        sourceComponent: transcriptComponent
+      }
+
+      Component {
+        id: transcriptComponent
+        Rectangle {
+          id: transcriptCard
+          width: Commons.Style.space(420)
+          implicitWidth: Commons.Style.space(420)
+          readonly property real maxBodyH: root.transcriptExpanded ? Commons.Style.space(310) : Commons.Style.space(165)
+          height: Math.min(maxBodyH, Math.max(Commons.Style.space(66), transcriptCol.implicitHeight + Commons.Style.space(42)))
+          implicitHeight: height
+          radius: root.panelRadius
         color: root.surfaceBg
         border.width: 1
         border.color: root.voiceSpeaking ? Commons.Color.accent : root.surfaceBorder
@@ -1519,16 +1646,39 @@ Item {
               }
             }
           }
+
+          Connections {
+            target: root
+            function onTranscriptUpdated() {
+              if (root.transcriptPinned) {
+                var maxY = Math.max(0, transcriptFlick.contentHeight - transcriptFlick.height)
+                root._programmaticScroll = true
+                transcriptFlick.contentY = maxY
+                root._programmaticScroll = false
+              }
+            }
+          }
+        }
         }
       }
 
-      // 3. Inline Text / Manual PTT Bar
-      Rectangle {
-        visible: root.showTextBar || root.vadMode === "manual"
+      // 3. Inline Text / Manual PTT Bar (Lazy-loaded)
+      Loader {
+        id: textBarLoader
+        active: root.showTextBar || root.vadMode === "manual"
+        visible: active
         anchors.right: parent.right
-        width: Commons.Style.space(420)
-        height: Commons.Style.space(40)
-        radius: 20
+        sourceComponent: textBarComponent
+      }
+
+      Component {
+        id: textBarComponent
+        Rectangle {
+          width: Commons.Style.space(420)
+          height: Commons.Style.space(40)
+          implicitWidth: Commons.Style.space(420)
+          implicitHeight: Commons.Style.space(40)
+          radius: 20
         color: root.surfaceBg
         border.width: 1
         border.color: root.surfaceBorder
@@ -1599,6 +1749,7 @@ Item {
               onClicked: sendChatBtn.send()
             }
           }
+        }
         }
       }
 
@@ -1693,7 +1844,9 @@ Item {
                 MouseArea {
                   anchors.fill: parent
                   cursorShape: Qt.PointingHandCursor
-                  onClicked: backendStartProc.running = true
+                  onClicked: {
+                    if (!backendStartProc.running) backendStartProc.running = true
+                  }
                 }
               }
             }
@@ -1748,6 +1901,7 @@ Item {
           }
         }
       }
+    }
     }
   }
 }

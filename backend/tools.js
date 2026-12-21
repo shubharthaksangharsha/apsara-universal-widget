@@ -18,7 +18,7 @@
  *   - No additional installation required
  */
 
-const nodemailer = require('nodemailer');
+let nodemailerModule = null;
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -348,7 +348,10 @@ function initEmailTransporter() {
   }
 
   if (!emailTransporter) {
-    emailTransporter = nodemailer.createTransport({
+    if (!nodemailerModule) {
+      nodemailerModule = require('nodemailer');
+    }
+    emailTransporter = nodemailerModule.createTransport({
       service: 'gmail',
       auth: {
         user: process.env.EMAIL_USER,
