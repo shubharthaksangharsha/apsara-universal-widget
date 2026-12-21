@@ -393,6 +393,30 @@ class ApsaraDaemon:
                 return True
             return any(str(p.get("availability") or "") != "not available" for p in ports if isinstance(p, dict))
 
+        def _friendly_source_label(name: str, desc: str) -> str | None:
+            nl = name.lower()
+            dl = desc.lower()
+            if "logitech" in nl or "logitech" in dl:
+                return "Logitech Camera"
+            if "mic1" in nl or "digital microphone" in dl:
+                return "Laptop Mic"
+            if name == def_src:
+                return desc
+            return None
+
+        def _friendly_sink_label(name: str, desc: str) -> str | None:
+            nl = name.lower()
+            dl = desc.lower()
+            if nl.startswith("bluez_output") or dl == "w3":
+                return "W3 Speaker" if "w3" in dl else f"{desc} (BT)"
+            if "speaker__sink" in nl or dl.endswith(" speaker"):
+                return "Laptop Speaker"
+            if "hdmi-stereo" in nl or "ga106" in dl:
+                return "Monitor Speaker (HDMI)"
+            if name == def_sink:
+                return desc
+            return None
+
         sources: list[dict] = []
         src_labels: dict[str, str] = {}
         for s in raw_sources:
@@ -402,12 +426,13 @@ class ApsaraDaemon:
             if not name:
                 continue
             desc = str(s.get("description") or name)
-            src_labels[name] = desc
-            if name.endswith(".monitor") or "apsara_aec" in name or not _node_available(s, def_src):
+            friendly = _friendly_source_label(name, desc)
+            src_labels[name] = friendly or desc
+            if name.endswith(".monitor") or "apsara_aec" in name or not _node_available(s, def_src) or not friendly:
                 continue
             sources.append({
                 "name": name,
-                "label": desc,
+                "label": friendly,
                 "active": name == def_src,
             })
 
@@ -420,12 +445,13 @@ class ApsaraDaemon:
             if not name:
                 continue
             desc = str(s.get("description") or name)
-            sink_labels[name] = desc
-            if "apsara_aec" in name or not _node_available(s, def_sink):
+            friendly = _friendly_sink_label(name, desc)
+            sink_labels[name] = friendly or desc
+            if "apsara_aec" in name or not _node_available(s, def_sink) or not friendly:
                 continue
             sinks.append({
                 "name": name,
-                "label": desc,
+                "label": friendly,
                 "active": name == def_sink,
             })
 
@@ -704,6 +730,23 @@ class ApsaraDaemon:
         self.aec_module_id = None
         self.aec_source_name = None
 
+    def _ensure_paplay_full_volume(self, pid: int) -> None:
+        if not shutil.which("pactl"):
+            return
+        time.sleep(0.08)
+        if not self.voice_active:
+            return
+        for si in (self._pactl_json(["list", "sink-inputs"]) or []):
+            if not isinstance(si, dict):
+                continue
+            props = si.get("properties") or {}
+            if str(props.get("application.process.id") or "") == str(pid):
+                idx = si.get("index")
+                if isinstance(idx, int):
+                    subprocess.run(["pactl", "set-sink-input-mute", str(idx), "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+                    subprocess.run(["pactl", "set-sink-input-volume", str(idx), "65536"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+                break
+
     def _start_playback(self) -> subprocess.Popen | None:
         if shutil.which("paplay"):
             cmd = [
@@ -713,16 +756,21 @@ class ApsaraDaemon:
                 "--channels=1",
                 "--raw",
                 "--latency-msec=75",
+                "--volume=65536",
                 "--property=media.name=Apsara Voice",
             ]
             if self.aec_module_id:
                 cmd.extend(["--device=apsara_aec_spk"])
-            return subprocess.Popen(
+            elif self.active_voice_sink and "apsara_aec" not in self.active_voice_sink:
+                cmd.extend([f"--device={self.active_voice_sink}"])
+            proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            self._spawn(self._ensure_paplay_full_volume, proc.pid)
+            return proc
         return None
 
     def _stop_playback(self) -> None:
