@@ -86,6 +86,7 @@ let serverLiveConfig = {
   thinkingLevel: 'minimal',
   includeThoughts: true,
   vadMode: 'auto',
+  speechSpeed: '1.0',
   startSensitivity: 'LOW',
   endSensitivity: 'HIGH',
   prefixPaddingMs: 100,
@@ -98,6 +99,17 @@ let serverLiveConfig = {
   audioDucking: true,
   duckVolumePct: 20,
 };
+
+function normalizeSpeechSpeed(v) {
+  const s = String(v || '1.0').replace(/x$/i, '').trim();
+  if (s === '0.8' || s === '1.0' || s === '1.2' || s === '1.4') return s;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return '1.0';
+  if (n <= 0.9) return '0.8';
+  if (n >= 1.3) return '1.4';
+  if (n >= 1.1) return '1.2';
+  return '1.0';
+}
 
 function clampDuckPct(v, fallback = 20) {
   const n = Number(v);
@@ -582,6 +594,10 @@ function createAutomationBackend({
         if (args.vadMode !== undefined) {
           patch.vadMode = args.vadMode === 'manual' ? 'manual' : 'auto';
           reconnectFields.push('vadMode');
+        }
+        if (args.speechSpeed !== undefined) {
+          patch.speechSpeed = normalizeSpeechSpeed(args.speechSpeed);
+          reconnectFields.push('speechSpeed');
         }
         if (args.includeThoughts !== undefined) {
           patch.includeThoughts = Boolean(args.includeThoughts);

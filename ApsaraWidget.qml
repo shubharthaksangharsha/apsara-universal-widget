@@ -44,6 +44,8 @@ Item {
   property string thinkingLevel: "minimal"
   property bool includeThoughts: true
   property bool proactiveAudio: true
+  property string speechSpeed: "1.0"
+  property var speechSpeeds: ["0.8", "1.0", "1.2", "1.4"]
 
   property bool wakewordEnabled: true
   property bool wakewordGreeting: true
@@ -463,6 +465,7 @@ Item {
           root.configuredVoice = msg.live.config.voice || root.configuredVoice
           root.cuModel = msg.live.config.cuModel || root.cuModel
           root.vadMode = msg.live.config.vadMode || root.vadMode
+          if (msg.live.config.speechSpeed !== undefined) root.speechSpeed = String(msg.live.config.speechSpeed)
           root.thinkingLevel = msg.live.config.thinkingLevel || root.thinkingLevel
           if (msg.live.config.includeThoughts !== undefined) root.includeThoughts = Boolean(msg.live.config.includeThoughts)
           if (msg.live.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.live.config.proactiveAudio)
@@ -538,6 +541,7 @@ Item {
       root.cuModel = msg.config.cuModel || root.cuModel
       root.vadMode = msg.config.vadMode || root.vadMode
       root.thinkingLevel = msg.config.thinkingLevel || root.thinkingLevel
+      if (msg.config.speechSpeed !== undefined) root.speechSpeed = String(msg.config.speechSpeed)
       if (msg.config.includeThoughts !== undefined) root.includeThoughts = Boolean(msg.config.includeThoughts)
       if (msg.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.config.proactiveAudio)
       if (msg.config.audioDucking !== undefined) root.audioDucking = Boolean(msg.config.audioDucking)
@@ -1061,6 +1065,46 @@ Item {
                         onClicked: {
                           root.vadMode = "manual"
                           root.sendCtl({ cmd: "set_live_config", config: { vadMode: "manual" } })
+                        }
+                      }
+                    }
+                  }
+
+                  Text {
+                    text: "SPEAKING SPEED"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Repeater {
+                      model: root.speechSpeeds
+                      delegate: Rectangle {
+                        required property string modelData
+                        Layout.fillWidth: true
+                        height: Commons.Style.space(24)
+                        radius: Math.max(4, root.panelRadius - 4)
+                        color: root.speechSpeed === modelData ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                        Text {
+                          anchors.centerIn: parent
+                          text: modelData + "x"
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.bodySmall
+                          color: root.speechSpeed === modelData ? Commons.Color.background : root.surfaceText
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: {
+                            root.speechSpeed = modelData
+                            root.sendCtl({ cmd: "set_live_config", config: { speechSpeed: modelData } })
+                          }
                         }
                       }
                     }

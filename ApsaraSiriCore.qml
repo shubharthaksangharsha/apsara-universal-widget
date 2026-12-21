@@ -23,31 +23,31 @@ Item {
     return "disconnected"
   }
 
+  // Vegeta Ultra Ego & Ki Charging palette (from ~/theme-manager/themes/vegeta/colors.toml)
   readonly property color accent1: {
-    if (visualState === "speaking") return "#38bdf8"
-    if (visualState === "listening") return "#22d3ee"
-    if (visualState === "thinking") return "#facc15"
-    if (visualState === "muted") return "#94a3b8"
-    return Commons.Color.accent
+    if (visualState === "speaking") return "#c084fc"   // Ultra Ego magenta-purple
+    if (visualState === "listening") return "#38bdf8"  // Saiyajin Blue / Cyan Ki
+    if (visualState === "thinking") return "#fbbf24"   // Golden Super/Overdrive Ki
+    if (visualState === "muted") return "#7a8fb8"
+    return "#38bdf8"
   }
 
   readonly property color accent2: {
-    if (visualState === "speaking") return "#ec4899"
-    if (visualState === "listening") return "#34d399"
-    if (visualState === "thinking") return "#a855f7"
+    if (visualState === "speaking") return "#fbbf24"   // Golden Ki lightning
+    if (visualState === "listening") return "#34d399"  // Emerald energy spark
+    if (visualState === "thinking") return "#a855f7"   // Ultra Ego purple surge
     return "#a855f7"
   }
 
   readonly property color accent3: {
-    if (visualState === "speaking") return "#a855f7"
-    if (visualState === "listening") return "#6366f1"
-    return "#38bdf8"
+    if (visualState === "speaking") return "#38bdf8"
+    if (visualState === "listening") return "#c084fc"
+    if (visualState === "thinking") return "#fde047"
+    return "#fbbf24"
   }
 
   property real phaseTick: 0.0
   property real smoothedLevel: 0.0
-  property bool eyeBlink: false
-  property bool gesturePhase: false
   readonly property bool shouldAnimate: root.active && (root.speaking || root.listening || root.thinking || root.connected || root.smoothedLevel > 0.01)
 
   implicitWidth: coreSize + 10
@@ -57,10 +57,17 @@ Item {
     if (!shouldAnimate) {
       root.smoothedLevel = 0.0
       waveCanvas.requestPaint()
+      kiCanvas.requestPaint()
     }
   }
-  onVisualStateChanged: waveCanvas.requestPaint()
-  onConnectedChanged: waveCanvas.requestPaint()
+  onVisualStateChanged: {
+    waveCanvas.requestPaint()
+    kiCanvas.requestPaint()
+  }
+  onConnectedChanged: {
+    waveCanvas.requestPaint()
+    kiCanvas.requestPaint()
+  }
 
   Timer {
     id: animTimer
@@ -69,30 +76,10 @@ Item {
     running: root.shouldAnimate
     onTriggered: {
       root.smoothedLevel += (Math.min(1.0, Math.max(0.0, root.audioLevel)) - root.smoothedLevel) * 0.34
-      root.phaseTick += root.speaking ? 0.32 : (root.listening ? 0.22 : 0.11)
+      root.phaseTick += root.speaking ? 0.34 : (root.thinking ? 0.28 : (root.listening ? 0.22 : 0.12))
       waveCanvas.requestPaint()
+      kiCanvas.requestPaint()
     }
-  }
-
-  Timer {
-    interval: 4200
-    repeat: true
-    running: root.active && root.visible
-    onTriggered: blinkTimer.restart()
-  }
-
-  Timer {
-    id: blinkTimer
-    interval: 140
-    repeat: false
-    onRunningChanged: root.eyeBlink = running
-  }
-
-  Timer {
-    interval: 420
-    repeat: true
-    running: root.speaking
-    onTriggered: root.gesturePhase = !root.gesturePhase
   }
 
   // Soft outer glow halo
@@ -215,171 +202,106 @@ Item {
     }
   }
 
-  // Frosted dark lens housing the animated Pixel Robot
+  // Dark Vegeta Void Orb housing the Ultra Ego / Ki Charging Energy Core
   Rectangle {
     id: glassLens
     anchors.centerIn: parent
     width: root.coreSize - 4
     height: root.coreSize - 4
     radius: width / 2
-    color: "#0b101d"
-    border.width: 1
-    border.color: Qt.rgba(1, 1, 1, 0.16)
+    color: "#060913"
+    border.width: 1.5
+    border.color: root.connected ? Qt.rgba(root.accent1.r, root.accent1.g, root.accent1.b, 0.45) : Qt.rgba(1, 1, 1, 0.14)
     clip: true
 
-    scale: coreMouse.pressed ? 0.94 : (coreMouse.containsMouse ? 1.05 : 1.0)
+    scale: coreMouse.pressed ? 0.94 : (coreMouse.containsMouse ? 1.06 : 1.0)
     Behavior on scale { NumberAnimation { duration: Commons.Style.duration(140); easing.type: Easing.OutCubic } }
 
-    // Pixel Robot figure centered in the lens
-    Item {
-      id: robot
+    // Rising Ki aura flames & lightning bolts inside the orb
+    Canvas {
+      id: kiCanvas
+      anchors.fill: parent
+      renderStrategy: Canvas.Cooperative
+      Component.onCompleted: requestPaint()
+
+      onPaint: {
+        var ctx = getContext("2d")
+        var w = width
+        var h = height
+        ctx.clearRect(0, 0, w, h)
+
+        var cx = w / 2
+        var cy = h / 2
+        var surge = root.speaking
+          ? (0.55 + root.smoothedLevel * 0.45)
+          : (root.thinking ? 0.65 : (root.listening ? (0.35 + root.smoothedLevel * 0.5) : 0.22))
+
+        // Radial Ki glow
+        var grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, w * 0.48)
+        grad.addColorStop(0.0, "#ffffff")
+        grad.addColorStop(0.28, String(root.accent1))
+        grad.addColorStop(0.65, String(root.accent2))
+        grad.addColorStop(1.0, "transparent")
+        ctx.globalAlpha = root.connected ? (0.38 + surge * 0.38) : 0.20
+        ctx.fillStyle = grad
+        ctx.beginPath()
+        ctx.arc(cx, cy, w * 0.48, 0, Math.PI * 2)
+        ctx.fill()
+
+        // Rising Ki plasma wisps (3 vertical flames surging upward)
+        ctx.globalAlpha = root.connected ? (0.55 + surge * 0.35) : 0.22
+        for (var k = 0; k < 3; k++) {
+          var ox = cx + Math.sin(root.phaseTick * (0.9 + k * 0.3) + k * 2.1) * (w * 0.18)
+          var rise = ((root.phaseTick * (0.35 + k * 0.12) + k * 0.33) % 1.0)
+          var oy = h * (0.88 - rise * 0.72)
+          var r = (w * 0.08) * (1.0 - rise * 0.5) * (0.8 + surge * 0.5)
+          ctx.fillStyle = (k === 1) ? String(root.accent2) : String(root.accent1)
+          ctx.beginPath()
+          ctx.arc(ox, oy, Math.max(1.2, r), 0, Math.PI * 2)
+          ctx.fill()
+        }
+
+        // Vegeta Ki lightning arcs when charging/speaking/thinking
+        if (root.connected && (root.speaking || root.thinking || root.listening)) {
+          ctx.strokeStyle = String(root.accent3)
+          ctx.lineWidth = 1.2
+          ctx.globalAlpha = 0.45 + surge * 0.45
+          for (var b = 0; b < 2; b++) {
+            var a0 = root.phaseTick * (b === 0 ? 1.3 : -1.1) + b * 3.14
+            var x1 = cx + Math.cos(a0) * (w * 0.16)
+            var y1 = cy + Math.sin(a0) * (h * 0.16)
+            var x2 = cx + Math.cos(a0 + 0.45) * (w * 0.30)
+            var y2 = cy + Math.sin(a0 + 0.45) * (h * 0.30)
+            var x3 = cx + Math.cos(a0 + 0.22) * (w * 0.42)
+            var y3 = cy + Math.sin(a0 + 0.22) * (h * 0.42)
+            ctx.beginPath()
+            ctx.moveTo(x1, y1)
+            ctx.lineTo(x2, y2)
+            ctx.lineTo(x3, y3)
+            ctx.stroke()
+          }
+        }
+      }
+    }
+
+    // Inner charging Ki core nucleus
+    Rectangle {
       anchors.centerIn: parent
-      anchors.verticalCenterOffset: root.speaking && root.gesturePhase ? -1.5 : 0
-      width: 34
-      height: 40
-      opacity: root.connected ? 1.0 : 0.72
-      Behavior on anchors.verticalCenterOffset { NumberAnimation { duration: 180 } }
+      width: Math.max(10, (root.coreSize * 0.30) * (1.0 + (root.speaking ? root.smoothedLevel * 0.42 : (root.thinking ? 0.22 : root.smoothedLevel * 0.28))))
+      height: width
+      radius: width / 2
+      color: root.muted ? "#475569" : root.accent1
+      border.width: 1.5
+      border.color: root.connected ? "#ffffff" : Qt.rgba(1, 1, 1, 0.35)
+      opacity: root.connected ? 0.95 : 0.65
 
-      // Antenna
       Rectangle {
-        width: 2
-        height: 6
-        radius: 1
-        color: "#cbd5e1"
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.top: parent.top
-      }
-      Rectangle {
-        width: 6
-        height: 6
-        radius: 3
-        color: root.accent1
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.top: parent.top
-        anchors.topMargin: -2
-      }
-
-      // Ears
-      Rectangle {
-        x: 2; y: 11; width: 3.5; height: 8; radius: 1.5
-        color: "#64748b"
-      }
-      Rectangle {
-        x: 28.5; y: 11; width: 3.5; height: 8; radius: 1.5
-        color: "#64748b"
-      }
-
-      // Head
-      Rectangle {
-        id: head
-        x: 5
-        y: 6
-        width: 24
-        height: 18
-        radius: 5
-        color: "#e2e8f0"
-        border.width: 1
-        border.color: Qt.rgba(1, 1, 1, 0.5)
-        rotation: root.thinking ? 7 : (root.listening && !root.muted ? -7 : 0)
-        Behavior on rotation { NumberAnimation { duration: Commons.Style.duration(220); easing.type: Easing.OutCubic } }
-
-        // Eyes
-        Row {
-          anchors.horizontalCenter: parent.horizontalCenter
-          anchors.top: parent.top
-          anchors.topMargin: 5
-          spacing: 6
-          Rectangle {
-            width: 4
-            height: root.eyeBlink ? 1.5 : (root.muted ? 2 : 5)
-            radius: 1.5
-            color: root.thinking ? "#facc15" : root.accent1
-            Behavior on height { NumberAnimation { duration: 80 } }
-          }
-          Rectangle {
-            width: 4
-            height: root.eyeBlink ? 1.5 : (root.muted ? 2 : 5)
-            radius: 1.5
-            color: root.thinking ? "#facc15" : root.accent1
-            Behavior on height { NumberAnimation { duration: 80 } }
-          }
-        }
-
-        // 3-bar speaking mouth
-        Row {
-          anchors.horizontalCenter: parent.horizontalCenter
-          anchors.bottom: parent.bottom
-          anchors.bottomMargin: 3
-          spacing: 2
-          readonly property real lvl: root.speaking ? (0.4 + root.smoothedLevel * 0.9) : 0.2
-          Rectangle {
-            width: 2.5
-            height: Math.max(2, 2 + parent.lvl * (root.gesturePhase ? 4.0 : 2.5))
-            radius: 1
-            color: root.speaking ? root.accent2 : "#0f172a"
-            anchors.verticalCenter: parent.verticalCenter
-          }
-          Rectangle {
-            width: 2.5
-            height: Math.max(2, 2 + parent.lvl * (root.gesturePhase ? 2.5 : 4.5))
-            radius: 1
-            color: root.speaking ? root.accent2 : "#0f172a"
-            anchors.verticalCenter: parent.verticalCenter
-          }
-          Rectangle {
-            width: 2.5
-            height: Math.max(2, 2 + parent.lvl * (root.gesturePhase ? 4.0 : 2.5))
-            radius: 1
-            color: root.speaking ? root.accent2 : "#0f172a"
-            anchors.verticalCenter: parent.verticalCenter
-          }
-        }
-      }
-
-      // Body
-      Rectangle {
-        x: 8
-        y: 25
-        width: 18
-        height: 12
-        radius: 4
-        color: "#475569"
-        border.width: 1
-        border.color: Qt.rgba(1, 1, 1, 0.25)
-
-        Rectangle {
-          anchors.centerIn: parent
-          width: 6
-          height: 6
-          radius: 3
-          color: root.accent2
-        }
-      }
-
-      // Left arm (cups ear when listening!)
-      Rectangle {
-        x: 3
-        y: 26
-        width: 4
-        height: 10
-        radius: 2
-        color: "#cbd5e1"
-        transformOrigin: Item.Top
-        rotation: root.listening && !root.muted && !root.speaking ? -115 : (root.speaking ? (root.gesturePhase ? 35 : 10) : 0)
-        Behavior on rotation { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-      }
-
-      // Right arm (shh when muted, chin on thinking, gesture when speaking)
-      Rectangle {
-        x: 27
-        y: 26
-        width: 4
-        height: 10
-        radius: 2
-        color: "#cbd5e1"
-        transformOrigin: Item.Top
-        rotation: root.muted ? -115 : (root.thinking ? -100 : (root.speaking ? (root.gesturePhase ? -35 : -10) : 0))
-        Behavior on rotation { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+        anchors.centerIn: parent
+        width: parent.width * 0.48
+        height: width
+        radius: width / 2
+        color: "#ffffff"
+        opacity: root.connected ? 0.9 : 0.4
       }
     }
   }
