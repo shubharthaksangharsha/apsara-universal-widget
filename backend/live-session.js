@@ -282,6 +282,7 @@ class LiveSessionManager {
     this.inputTranscriptBuf = '';
     this.outputTranscriptBuf = '';
     this.thoughtBuf = '';
+    this.recentTurns = [];
     this._suppressOldAudioUntil = 0;
   }
 
@@ -385,9 +386,13 @@ class LiveSessionManager {
       '2.0': '\n\n[Speaking Pace]\nSpeak rapidly at double-time (~2.0x pace), crisp and ultra-concise.',
     };
     const speedHint = speedAllowed ? (speedHints[speed] || '') : '';
+    const historyCtx =
+      !this.resumptionHandle && Array.isArray(this.recentTurns) && this.recentTurns.length > 0
+        ? `\n\n[Recent Conversation Context]\n${this.recentTurns.slice(-8).map((t) => `${t.role.toUpperCase()}: ${t.text}`).join('\n')}`
+        : '';
     const systemInstruction = proactiveVideoActive
-      ? `${baseInstruction}${speedHint}\n\n[Proactive Screen & Camera Guidance]\nYou receive live visual frames while screen/camera sharing is active. Speak proactively ONLY when you notice a meaningful change, error, compiler/runtime failure, warning, or helpful insight—stay quiet when the screen is idle or unchanged. Keep proactive comments brief (1-2 sentences).`
-      : `${baseInstruction}${speedHint}`;
+      ? `${baseInstruction}${speedHint}${historyCtx}\n\n[Proactive Screen & Camera Guidance]\nYou receive live visual frames while screen/camera sharing is active. Speak proactively ONLY when you notice a meaningful change, error, compiler/runtime failure, warning, or helpful insight—stay quiet when the screen is idle or unchanged. Keep proactive comments brief (1-2 sentences).`
+      : `${baseInstruction}${speedHint}${historyCtx}`;
 
     const cfg = {
       responseModalities: [useTextOnly ? Modality.TEXT : Modality.AUDIO],
@@ -553,9 +558,13 @@ class LiveSessionManager {
     const duplexRule = caps.isDuplex
       ? '\n\n[CRITICAL TOOL EXECUTION RULE]\nYou MUST invoke your function tools whenever the user asks to act, open/close/switch widget windows (control_widget_ui), check system/battery (get_system_status), run Python (run_python), automate desktop tasks (run_computer_task), or exit/say goodbye (bye). NEVER say "shutting down", "opening the window", or "switching now" without actually calling the corresponding tool first.'
       : '';
+    const historyCtx =
+      !this.resumptionHandle && Array.isArray(this.recentTurns) && this.recentTurns.length > 0
+        ? `\n\n[Recent Conversation Context]\n${this.recentTurns.slice(-8).map((t) => `${t.role.toUpperCase()}: ${t.text}`).join('\n')}`
+        : '';
     const systemInstruction = proactiveVideoActive
-      ? `${baseInstruction}${speedHint}${duplexRule}\n\n[Proactive Screen Guidance]\nYou see the user's live desktop/camera frames. Stay concise and only speak unprompted if something urgent or noteworthy changes on screen.`
-      : `${baseInstruction}${speedHint}${duplexRule}`;
+      ? `${baseInstruction}${speedHint}${duplexRule}${historyCtx}\n\n[Proactive Screen Guidance]\nYou see the user's live desktop/camera frames. Stay concise and only speak unprompted if something urgent or noteworthy changes on screen.`
+      : `${baseInstruction}${speedHint}${duplexRule}${historyCtx}`;
 
     const genConfig = {
       speech_config: [{ voice: this.config.voice || 'Aoede', language: 'en-US' }],
@@ -1398,7 +1407,20 @@ class LiveSessionManager {
     return this.sendClientContent(notice, { turnComplete: true, role: 'user' });
   }
 
-  disconnect() {
+  _recordTurn(role, text) {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    if (!Array.isArray(this.recentTurns)) this.recentTurns = [];
+    const last = this.recentTurns[this.recentTurns.length - 1];
+    if (last && last.role === role) {
+      last.text = clean.slice(0, 400);
+    } else {
+      this.recentTurns.push({ role, text: clean.slice(0, 400) });
+      if (this.recentTurns.length > 12) this.recentTurns.shift();
+    }
+  }
+
+  disconnect({ silent = false } = {}) {
     this.closingIntentionally = true;
     this._clearGoAwayTimer();
     this._stopKeepaliveTimer();
@@ -1424,7 +1446,9 @@ class LiveSessionManager {
     this.outputTranscriptBuf = '';
     this.thoughtBuf = '';
     this.cancelledCallIds.clear();
-    this.emit({ type: 'disconnected', reason: 'user_stopped' });
+    if (!silent) {
+      this.emit({ type: 'disconnected', reason: 'user_stopped' });
+    }
   }
 }
 

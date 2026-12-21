@@ -1423,6 +1423,21 @@ class ApsaraDaemon:
             direct = bool(msg.get("direct"))
             if ws and not ws.closed and not direct:
                 self._spawn(ws.send_json, {"type": "text", "text": text})
+            elif not direct:
+                def _connect_and_send() -> None:
+                    if not self.voice_active:
+                        self.start_voice(wake_greeting=False)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and self.voice_active:
+                        w = self.ws
+                        if w and not w.closed:
+                            try:
+                                w.send_json({"type": "text", "text": text})
+                            except Exception:
+                                pass
+                            return
+                        time.sleep(0.15)
+                self._spawn(_connect_and_send)
             else:
                 def _start_auto():
                     payload = {"goal": text}
@@ -1492,13 +1507,14 @@ class ApsaraDaemon:
             ws = self.ws
             if ws and not ws.closed:
                 self._spawn(ws.send_json, {"type": "activity_end"})
-        elif cmd in ("add_api_key", "select_api_key", "remove_api_key", "reset_api_usage"):
+        elif cmd in ("add_api_key", "select_api_key", "remove_api_key", "reset_api_usage", "toggle_auto_switch_keys"):
             def _key_op() -> None:
                 route = {
                     "add_api_key": "/api/keys/add",
                     "select_api_key": "/api/keys/select",
                     "remove_api_key": "/api/keys/remove",
                     "reset_api_usage": "/api/keys/reset",
+                    "toggle_auto_switch_keys": "/api/keys/auto-switch",
                 }[cmd]
                 res = http_json("POST", route, msg.get("payload") or {}, timeout=4.0)
                 if res.get("success") and res.get("usage"):

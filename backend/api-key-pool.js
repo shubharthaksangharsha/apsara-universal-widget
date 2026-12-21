@@ -87,6 +87,7 @@ class ApiKeyPool {
   constructor() {
     this.keys = [];
     this.activeKeyId = null;
+    this.autoSwitch = true;
     this.dailyTokenBudget = DEFAULT_DAILY_TOKEN_BUDGET;
     this._saveTimer = null;
     this.load();
@@ -99,6 +100,7 @@ class ApiKeyPool {
         if (raw && Array.isArray(raw.keys)) {
           this.keys = raw.keys.map((k) => this._normalizeEntry(k)).filter((k) => k.key);
           this.activeKeyId = raw.activeKeyId || null;
+          if (typeof raw.autoSwitch === 'boolean') this.autoSwitch = raw.autoSwitch;
           if (Number(raw.dailyTokenBudget) > 0) {
             this.dailyTokenBudget = Number(raw.dailyTokenBudget);
           }
@@ -165,6 +167,7 @@ class ApiKeyPool {
         JSON.stringify(
           {
             activeKeyId: this.activeKeyId,
+            autoSwitch: this.autoSwitch,
             dailyTokenBudget: this.dailyTokenBudget,
             keys: this.keys,
           },
@@ -209,11 +212,17 @@ class ApiKeyPool {
       return this.getPublicSummary();
     }
     const entry = this._normalizeEntry({
-      label: label || `Key ${this.keys.length + 1}`,
+      label: label || `Apsara Key ${this.keys.length + 1}`,
       key: cleanKey,
     });
     this.keys.push(entry);
     if (!this.activeKeyId) this.activeKeyId = entry.id;
+    this.saveNow();
+    return this.getPublicSummary();
+  }
+
+  setAutoSwitch(enabled) {
+    this.autoSwitch = Boolean(enabled);
     this.saveNow();
     return this.getPublicSummary();
   }
@@ -309,7 +318,7 @@ class ApiKeyPool {
     }
     target.lastError = String(reason || 'Rate limit / quota exhausted').slice(0, 140);
 
-    const next = this.keys.find((k) => k.id !== target.id && k.exhaustedUntil <= Date.now());
+    const next = this.autoSwitch ? this.keys.find((k) => k.id !== target.id && k.exhaustedUntil <= Date.now()) : null;
     if (next) this.activeKeyId = next.id;
     this.saveNow();
     return next ? next.key : null;
@@ -396,6 +405,7 @@ class ApiKeyPool {
 
     return {
       activeKeyId: this.activeKeyId,
+      autoSwitch: this.autoSwitch,
       dailyTokenBudget: this.dailyTokenBudget,
       totalTokensToday: totalTokensAll,
       totalRequestsToday: totalRequestsAll,

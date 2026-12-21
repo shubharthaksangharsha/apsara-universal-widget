@@ -792,13 +792,14 @@ function createAutomationBackend({
           restarted = 'live';
           setTimeout(() => {
             try {
-              mgr.disconnect();
-              mgr.systemInstruction = AUTOMATION_SYSTEM_PROMPT;
+              mgr.emit({ type: 'status', status: 'reconnecting', message: 'Switching Live session...' });
+              mgr.disconnect({ silent: true });
+              mgr.systemInstruction = `${AUTOMATION_SYSTEM_PROMPT}${memoryManager.formatPromptContext()}`;
               mgr.connect().catch(() => {});
             } catch {
               // ignore
             }
-          }, 650);
+          }, 450);
         }
 
         return {
@@ -819,13 +820,14 @@ function createAutomationBackend({
           if (mgr) {
             setTimeout(() => {
               try {
-                mgr.disconnect();
-                mgr.systemInstruction = AUTOMATION_SYSTEM_PROMPT;
+                mgr.emit({ type: 'status', status: 'reconnecting', message: 'Restarting Live session...' });
+                mgr.disconnect({ silent: true });
+                mgr.systemInstruction = `${AUTOMATION_SYSTEM_PROMPT}${memoryManager.formatPromptContext()}`;
                 mgr.connect().catch(() => {});
               } catch {
                 // ignore
               }
-            }, 600);
+            }, 450);
           }
           return { ok: true, restarted: 'live' };
         }
@@ -1242,8 +1244,13 @@ function createAutomationBackend({
             break;
           default:
             if (evt.type === 'transcript') {
-              if (evt.role === 'user') lastUserTxt = String(evt.text || '');
-              else if (evt.role === 'assistant') lastAssistantTxt = String(evt.text || '');
+              if (evt.role === 'user') {
+                lastUserTxt = String(evt.text || '');
+                manager?._recordTurn('user', lastUserTxt);
+              } else if (evt.role === 'assistant') {
+                lastAssistantTxt = String(evt.text || '');
+                manager?._recordTurn('assistant', lastAssistantTxt);
+              }
             }
             if (evt.type === 'transcript' && evt.role === 'user' && manager?.activeCaps?.isDuplex) {
               lastDuplexUserText = String(evt.text || '');
@@ -1309,16 +1316,18 @@ function createAutomationBackend({
             const noReconnectKeys = new Set(['cuModel', 'audioDucking', 'duckVolumePct']);
             const requiresReconnect = Object.keys(patch).some((k) => !noReconnectKeys.has(k));
             if (message.reconnect !== false && requiresReconnect) {
-              manager.disconnect();
-              manager.systemInstruction = AUTOMATION_SYSTEM_PROMPT;
+              safeSend({ type: 'status', status: 'reconnecting', message: 'Switching Live model...' });
+              manager.disconnect({ silent: true });
+              manager.systemInstruction = `${AUTOMATION_SYSTEM_PROMPT}${memoryManager.formatPromptContext()}`;
               await manager.connect();
             }
             break;
           }
 
           case 'reconnect': {
-            manager.disconnect();
-            manager.systemInstruction = AUTOMATION_SYSTEM_PROMPT;
+            safeSend({ type: 'status', status: 'reconnecting', message: 'Reconnecting Live...' });
+            manager.disconnect({ silent: true });
+            manager.systemInstruction = `${AUTOMATION_SYSTEM_PROMPT}${memoryManager.formatPromptContext()}`;
             await manager.connect(message.config || {});
             break;
           }
@@ -1550,6 +1559,12 @@ function createAutomationBackend({
 
   app.post('/api/keys/reset', (req, res) => {
     const usage = apiKeyPool.resetUsage(req.body?.id || null);
+    broadcastToClients({ type: 'usage_state', usage });
+    res.json({ success: true, usage });
+  });
+
+  app.post('/api/keys/auto-switch', (req, res) => {
+    const usage = apiKeyPool.setAutoSwitch(Boolean(req.body?.enabled));
     broadcastToClients({ type: 'usage_state', usage });
     res.json({ success: true, usage });
   });

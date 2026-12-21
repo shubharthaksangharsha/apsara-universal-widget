@@ -14,9 +14,24 @@ Item {
   property var manifest: null
   property bool opened: false
 
-  readonly property color surfaceBg: Commons.Color.menu.background
-  readonly property color surfaceBorder: Commons.Color.menu.border
-  readonly property color surfaceText: Commons.Color.menu.text
+  property string widgetTheme: "omarchy"
+  property var widgetThemes: [
+    { id: "omarchy", label: "Omarchy OS", bg: "", border: "", text: "" },
+    { id: "vegeta", label: "Vegeta Ego", bg: "#eb090d1a", border: "#a855f7", text: "#e6f1ff" },
+    { id: "auz", label: "Auz Amber", bg: "#eb13110d", border: "#f59e0b", text: "#fef3c7" },
+    { id: "swiss", label: "Signal Swiss", bg: "#eb140b0b", border: "#ef4444", text: "#fef2f2" },
+    { id: "stripe", label: "Stripe Mesh", bg: "#eb0d1021", border: "#6366f1", text: "#e0e7ff" },
+    { id: "linear", label: "Linear Dark", bg: "#eb0b0c10", border: "#38bdf8", text: "#f1f5f9" }
+  ]
+  readonly property var activeThemeObj: {
+    for (var i = 0; i < widgetThemes.length; i++) {
+      if (widgetThemes[i].id === widgetTheme) return widgetThemes[i]
+    }
+    return widgetThemes[0]
+  }
+  readonly property color surfaceBg: activeThemeObj.bg !== "" ? activeThemeObj.bg : Commons.Color.menu.background
+  readonly property color surfaceBorder: activeThemeObj.border !== "" ? activeThemeObj.border : Commons.Color.menu.border
+  readonly property color surfaceText: activeThemeObj.text !== "" ? activeThemeObj.text : Commons.Color.menu.text
   readonly property int panelRadius: Math.max(8, Commons.Style.cornerRadius)
 
   readonly property string ctlScriptPath: {
@@ -1518,6 +1533,28 @@ Item {
                           color: root.surfaceText
                         }
                         Rectangle {
+                          width: autoSwLbl.implicitWidth + 10
+                          height: 18
+                          radius: 4
+                          color: (root.usageSummary.autoSwitch !== false) ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.07)
+                          border.width: 1
+                          border.color: (root.usageSummary.autoSwitch !== false) ? Commons.Color.accent : root.surfaceBorder
+                          Text {
+                            id: autoSwLbl
+                            anchors.centerIn: parent
+                            text: "Auto-Switch: " + ((root.usageSummary.autoSwitch !== false) ? "ON" : "OFF")
+                            textFormat: Text.PlainText
+                            font.family: Commons.Style.font.family
+                            font.pixelSize: 9
+                            color: (root.usageSummary.autoSwitch !== false) ? Commons.Color.accent : Commons.Color.muted
+                          }
+                          MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.sendCtl({ cmd: "toggle_auto_switch_keys", payload: { enabled: !(root.usageSummary.autoSwitch !== false) } })
+                          }
+                        }
+                        Rectangle {
                           width: resetLbl.implicitWidth + 10
                           height: 18
                           radius: 4
@@ -1774,6 +1811,44 @@ Item {
                               }
                             }
                           }
+                        }
+                      }
+                    }
+                  }
+                  Text {
+                    text: "THEME (OMARCHY & TEMPLATE)"
+                    textFormat: Text.PlainText
+                    font.family: Commons.Style.font.family
+                    font.pixelSize: 10
+                    font.bold: true
+                    color: Commons.Color.muted
+                  }
+
+                  Flow {
+                    width: parent.width
+                    spacing: Commons.Style.space(5)
+                    Repeater {
+                      model: root.widgetThemes
+                      delegate: Rectangle {
+                        width: themeLbl.implicitWidth + Commons.Style.space(12)
+                        height: Commons.Style.space(22)
+                        radius: Math.max(4, root.panelRadius - 5)
+                        color: root.widgetTheme === modelData.id ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.05)
+                        border.width: 1
+                        border.color: root.widgetTheme === modelData.id ? Commons.Color.accent : root.surfaceBorder
+                        Text {
+                          id: themeLbl
+                          anchors.centerIn: parent
+                          text: modelData.label
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.caption
+                          color: root.widgetTheme === modelData.id ? Commons.Color.background : root.surfaceText
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: root.widgetTheme = modelData.id
                         }
                       }
                     }
@@ -2452,7 +2527,7 @@ Item {
               TextField {
                 id: autoInputField
                 Layout.fillWidth: true
-                placeholderText: root.voiceConnected ? "Tell Live voice or automate..." : "Tell Apsara what to do on desktop..."
+                placeholderText: "Message Apsara Live..."
                 color: root.surfaceText
                 font.family: Commons.Style.font.family
                 font.pixelSize: Commons.Style.font.bodySmall
@@ -2470,16 +2545,11 @@ Item {
                   var t = autoInputField.text.trim()
                   if (!t) return
                   autoInputField.text = ""
-                  if (root.voiceConnected) {
-                    root.sendCtl({ cmd: "send_text", text: t })
-                  } else {
-                    root.sendCtl({ cmd: "run_automation", goal: t, model: root.cuModel })
-                    root.showAutomationCard = true
-                  }
+                  root.sendCtl({ cmd: "send_text", text: t })
                 }
                 Text {
                   anchors.centerIn: parent
-                  text: root.voiceConnected ? "Send" : "Run"
+                  text: "Send"
                   textFormat: Text.PlainText
                   font.family: Commons.Style.font.family
                   font.pixelSize: Commons.Style.font.bodySmall
@@ -2519,6 +2589,32 @@ Item {
             audioLevel: root.audioLevel
             coreSize: 38
             onClicked: root.minimized = false
+          }
+
+          Rectangle {
+            width: 18
+            height: 18
+            radius: 9
+            anchors.left: parent.left
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: -4
+            anchors.bottomMargin: -2
+            color: root.micMuted ? "#ef4444" : root.surfaceBg
+            border.width: 1
+            border.color: root.micMuted ? "#fca5a5" : root.surfaceBorder
+            Text {
+              anchors.centerIn: parent
+              text: root.micMuted ? "󰍭" : "󰍬"
+              textFormat: Text.PlainText
+              font.family: Commons.Style.font.family
+              font.pixelSize: 10
+              color: root.micMuted ? "#ffffff" : root.surfaceText
+            }
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.sendCtl({ cmd: "set_muted", muted: !root.micMuted })
+            }
           }
         }
 
