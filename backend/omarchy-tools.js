@@ -359,11 +359,61 @@ async function facecamControl(args = {}) {
   };
 }
 
+const TURBO_CTL = '/home/shubharthak/.local/bin/turbo-ctl';
+
+async function turboDisplayControl(args = {}) {
+  const action = String(args.action || 'status').toLowerCase().trim();
+  const rawVal = args.value !== undefined ? String(args.value).toLowerCase().trim() : '';
+  let argv = [];
+
+  if (action === 'status' || action === 'boost') {
+    argv = [action];
+  } else if (action === 'profile') {
+    const map = { saver: 'power-saver', 'power-saver': 'power-saver', balanced: 'balanced', perf: 'performance', performance: 'performance' };
+    const v = map[rawVal];
+    if (!v) return { ok: false, error: 'profile value must be power-saver (saver), balanced, or performance (perf).' };
+    argv = ['profile', v];
+  } else if (['watcher', 'thermald', 'animations', 'blur', 'edp', 'dp'].includes(action)) {
+    const v = rawVal === 'true' || rawVal === 'on' || rawVal === 'enable' ? 'on' : (rawVal === 'false' || rawVal === 'off' || rawVal === 'disable' ? 'off' : '');
+    if (!v) return { ok: false, error: `${action} value must be on or off.` };
+    argv = [action, v];
+  } else if (action === 'input') {
+    if (!['dp1', 'hdmi1', 'hdmi2'].includes(rawVal)) {
+      return { ok: false, error: 'Kogan input value must be dp1, hdmi1, or hdmi2.' };
+    }
+    argv = ['input', rawVal];
+  } else if (action === 'dphz') {
+    if (!['60', '100', '144', '165', '180'].includes(rawVal)) {
+      return { ok: false, error: 'Kogan refresh rate (dphz) must be 60, 100, 144, 165, or 180.' };
+    }
+    argv = ['dphz', rawVal];
+  } else if (action === 'gpu') {
+    if (!['intel', 'nvidia'].includes(rawVal)) {
+      return { ok: false, error: 'Primary GPU value must be intel or nvidia.' };
+    }
+    argv = args.logout ? ['gpu', rawVal, 'logout'] : ['gpu', rawVal];
+  } else {
+    return { ok: false, error: `Unknown turbo_display_control action "${action}".` };
+  }
+
+  const res = await run(TURBO_CTL, argv, { timeout: 15000 });
+  const parsed = parseJson(res.stdout);
+  if (parsed) {
+    return { ok: true, action, ...(rawVal ? { value: rawVal } : {}), ...parsed };
+  }
+  return {
+    ok: res.ok,
+    action,
+    error: (res.stderr || res.stdout || res.error || 'turbo-ctl returned no JSON').trim().slice(0, 400),
+  };
+}
+
 const OMARCHY_TOOL_HANDLERS = {
   bluetooth_control: bluetoothControl,
   monitor_control: monitorControl,
   game_control: gameControl,
   facecam_control: facecamControl,
+  turbo_display_control: turboDisplayControl,
 };
 
 function getOmarchyToolDeclarations(Behavior) {
@@ -446,6 +496,30 @@ function getOmarchyToolDeclarations(Behavior) {
         required: ['action'],
       },
     },
+    {
+      name: 'turbo_display_control',
+      description:
+        'Turbo & Display Control (turbo-ctl): read CPU/GPU temps, MHz & state (status), run Power Boost / unlock 400 MHz (boost), set Power Profile (profile: power-saver/balanced/performance), toggle Auto-Unlock <500MHz (watcher: on/off), thermald (thermald: on/off), Hyprland animations (animations: on/off), Hyprland blur (blur: on/off), Laptop Screen eDP-1 (edp: on/off), Kogan Monitor DP-3 (dp: on/off), switch Kogan Monitor input (input: dp1/hdmi1/hdmi2), set Kogan DP-3 refresh rate (dphz: 60/100/144/165/180), or switch Primary GPU (gpu: intel/nvidia; set logout=true only if user asks to log out immediately).',
+      ...nb,
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          action: {
+            type: 'STRING',
+            enum: ['status', 'boost', 'profile', 'watcher', 'thermald', 'animations', 'blur', 'edp', 'dp', 'input', 'dphz', 'gpu'],
+          },
+          value: {
+            type: 'STRING',
+            description: 'Target value for the action (e.g. performance/balanced/power-saver, on/off, dp1/hdmi1/hdmi2, 60/100/144/165/180, intel/nvidia).',
+          },
+          logout: {
+            type: 'BOOLEAN',
+            description: 'For gpu action only: true to log out immediately to apply primary GPU.',
+          },
+        },
+        required: ['action'],
+      },
+    },
   ];
 }
 
@@ -456,6 +530,7 @@ module.exports = {
   monitorControl,
   gameControl,
   facecamControl,
+  turboDisplayControl,
   resolveBluetoothDevice,
   resolveGame,
 };
