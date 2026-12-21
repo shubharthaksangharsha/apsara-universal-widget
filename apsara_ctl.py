@@ -299,6 +299,7 @@ class ApsaraDaemon:
         self.pending_wake_greeting = False
         self.interaction_in_progress = False
         self._cu_sig: tuple = ()
+        self._wake_sig: tuple = ()
         self._mon_cache_ts = 0.0
         self._mon_cache_name: str | None = None
         self._mon_cache_scale: str | None = None
@@ -674,6 +675,7 @@ class ApsaraDaemon:
                         self.pending_wake_greeting = False
                         self.ws.send_json({
                             "type": "text",
+                            "isWakeGreeting": True,
                             "text": "[Wake-word activated: the user just called 'Apsara'. Immediately greet them in 2 to 5 casual spoken words like 'Yes boss, what's up?' — keep it crisp and warm.]",
                         })
 
@@ -896,7 +898,7 @@ class ApsaraDaemon:
                 time.sleep(0.35)
 
     def refresh_snapshot(self) -> None:
-        snap = http_json("GET", "/api/snapshot", timeout=5.0)
+        snap = http_json("GET", "/api/snapshot?compact=1", timeout=5.0)
         if snap.get("success") and isinstance(snap.get("health"), dict):
             health = snap["health"]
             live_cfg = snap.get("live")
@@ -912,6 +914,7 @@ class ApsaraDaemon:
             wakeword_cfg = wakeword if wakeword.get("success") else None
 
         self._cu_sig = self._cu_signature(automation_state)
+        self._wake_sig = self._wakeword_signature(wakeword_cfg)
         emit({
             "event": "snapshot",
             "backendOnline": health.get("status") == "ok",
@@ -920,6 +923,21 @@ class ApsaraDaemon:
             "automation": automation_state,
             "wakeword": wakeword_cfg,
         })
+
+    @staticmethod
+    def _wakeword_signature(ww: dict | None) -> tuple:
+        if not isinstance(ww, dict):
+            return ()
+        cfg = ww.get("config") or {}
+        st = ww.get("status") or {}
+        return (
+            bool(cfg.get("enabled")),
+            bool(cfg.get("wakeGreeting")),
+            cfg.get("sound") or "",
+            bool(st.get("running")),
+            bool(st.get("paused")),
+            st.get("reason") or "",
+        )
 
     def handle_command(self, msg: dict) -> None:
         cmd = msg.get("cmd")
@@ -1076,6 +1094,18 @@ class ApsaraDaemon:
                     if sig != self._cu_sig:
                         self._cu_sig = sig
                         emit({"event": "cu_event", "payload": {"type": "automation_state", "automation": auto}})
+                    if self.ui_open:
+                        ww = http_json("GET", "/api/wakeword", timeout=2.0)
+                        if ww.get("success"):
+                            wsig = self._wakeword_signature(ww)
+                            if wsig != self._wake_sig:
+                                self._wake_sig = wsig
+                                emit({
+                                    "event": "wakeword_config",
+                                    "config": ww.get("config"),
+                                    "sounds": ww.get("sounds"),
+                                    "status": ww.get("status"),
+                                })
                 else:
                     offline_streak = min(offline_streak + 1, 5)
                     cu_running = False

@@ -216,16 +216,74 @@ function saveWakewordConfig(patch = {}) {
   return { ...wakewordConfig };
 }
 
+let wakewordStartingUntil = 0;
+
 function readWakewordStatus() {
   try {
-    if (!fs.existsSync(WAKEWORD_STATUS_PATH)) return { running: false };
+    if (!fs.existsSync(WAKEWORD_STATUS_PATH)) {
+      if (Date.now() < wakewordStartingUntil) {
+        return { running: false, paused: true, reason: 'starting', starting: true };
+      }
+      return { running: false };
+    }
     const status = JSON.parse(fs.readFileSync(WAKEWORD_STATUS_PATH, 'utf8'));
     if (status && typeof status.pid === 'number' && !fs.existsSync(`/proc/${status.pid}`)) {
+      if (Date.now() < wakewordStartingUntil) {
+        return { running: false, paused: true, reason: 'starting', starting: true };
+      }
       return { running: false };
     }
     return status;
   } catch {
     return { running: false };
+  }
+}
+
+function syncWakewordService(enabled, onDone) {
+  const widgetBin = path.join(__dirname, '..', 'bin', 'apsara-widget');
+  const finish = () => {
+    if (typeof onDone === 'function') {
+      try {
+        onDone();
+      } catch {
+        // ignore callback error
+      }
+    }
+  };
+
+  if (enabled) {
+    const cur = readWakewordStatus();
+    if (cur && cur.running) {
+      finish();
+      return;
+    }
+    wakewordStartingUntil = Date.now() + 12000;
+    const cmd = fs.existsSync(widgetBin) ? widgetBin : 'systemctl';
+    const args = fs.existsSync(widgetBin)
+      ? ['wakeword-start']
+      : ['--user', 'start', 'apsara-wakeword.service'];
+    try {
+      const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+      child.unref();
+    } catch {
+      // ignore spawn error
+    }
+    setTimeout(finish, 900);
+    setTimeout(finish, 2600);
+    setTimeout(finish, 5000);
+  } else {
+    wakewordStartingUntil = 0;
+    const cmd = fs.existsSync(widgetBin) ? widgetBin : 'systemctl';
+    const args = fs.existsSync(widgetBin)
+      ? ['wakeword-stop']
+      : ['--user', 'stop', 'apsara-wakeword.service'];
+    try {
+      const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+      child.unref();
+    } catch {
+      // ignore spawn error
+    }
+    setTimeout(finish, 400);
   }
 }
 
@@ -823,9 +881,9 @@ function createAutomationBackend({
           case 'text':
           case 'client_content': {
             if (!switchingModality && message.text) {
-              if (manager.activeCaps && manager.activeCaps.supportsDiscreteInput === false) {
+              if (!message.isWakeGreeting && manager.activeCaps && manager.activeCaps.supportsDiscreteInput === false) {
                 cuRunner.startTask(String(message.text).trim(), { model: serverLiveConfig.cuModel });
-              } else {
+              } else if (manager.activeCaps?.supportsDiscreteInput !== false) {
                 manager.sendClientContent(message.text, {
                   turnComplete: message.turnComplete !== false,
                   role: message.role || 'user',
@@ -1040,18 +1098,31 @@ function createAutomationBackend({
 
   app.post('/api/wakeword', (req, res) => {
     try {
-      const updated = saveWakewordConfig(req.body || {});
+      const body = req.body || {};
+      const updated = saveWakewordConfig(body);
+      const emitState = () => {
+        broadcastToClients({
+          type: 'wakeword_config',
+          config: { ...wakewordConfig },
+          sounds: listWakewordSounds(),
+          status: readWakewordStatus(),
+        });
+      };
+      if (typeof body.enabled === 'boolean') {
+        syncWakewordService(updated.enabled, emitState);
+      }
+      const status = readWakewordStatus();
       broadcastToClients({
         type: 'wakeword_config',
         config: updated,
         sounds: listWakewordSounds(),
-        status: readWakewordStatus(),
+        status,
       });
       res.json({
         success: true,
         config: updated,
         sounds: listWakewordSounds(),
-        status: readWakewordStatus(),
+        status,
       });
     } catch (error) {
       res.status(400).json({ success: false, error: error.message });

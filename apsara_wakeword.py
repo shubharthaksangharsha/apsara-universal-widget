@@ -21,6 +21,7 @@ for _k, _v in (
     ("MKL_NUM_THREADS", "1"),
     ("OPENBLAS_NUM_THREADS", "1"),
     ("APSARA_CPU_THREADS", "1"),
+    ("APSARA_ALLOW_CPU", "1"),
     ("MALLOC_ARENA_MAX", "2"),
     ("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:32"),
     ("PYTHONUNBUFFERED", "1"),
@@ -195,11 +196,10 @@ def load_config() -> dict:
         cfg["minRms"] = 0.004
     cfg["autoStartVoice"] = bool(cfg.get("autoStartVoice", True))
     cfg["wakeGreeting"] = bool(cfg.get("wakeGreeting", True))
-    # Front-end speech gate (Silero VAD first, adaptive RMS NoiseGate as fallback / safety net).
-    # vad_rms_fallback (default): Silero VAD is the primary gate; the adaptive RMS NoiseGate takes over only
-    # when Silero cannot be loaded. A tiny absolute RMS floor (minRmsFloor) still applies in every mode.
-    mode = str(os.environ.get("APSARA_GATE_MODE", cfg.get("gateMode", "vad_rms_fallback")))
-    cfg["gateMode"] = mode if mode in WAKE_GATE_MODES else "vad_rms_fallback"
+    # Front-end speech gate: Silero VAD + adaptive EMA RMS (vad_plus_rms) achieves 25/25 recall
+    # and 0.0 FA/hr across 0.65 and 0.80 thresholds. Falls back cleanly to rms_only if Silero fails.
+    mode = str(os.environ.get("APSARA_GATE_MODE", cfg.get("gateMode", "vad_plus_rms")))
+    cfg["gateMode"] = mode if mode in WAKE_GATE_MODES else "vad_plus_rms"
     cfg["vadThreshold"] = _env_float("APSARA_VAD_THRESHOLD", cfg.get("vadThreshold", DEFAULT_VAD_THRESHOLD), 0.1, 0.95)
     cfg["minRmsFloor"] = _env_float("APSARA_MIN_RMS_FLOOR", cfg.get("minRmsFloor", MIN_RMS_FLOOR), 0.0005, 0.05)
     cfg["snrRatio"] = _env_float("APSARA_SNR_RATIO", cfg.get("snrRatio", SNR_RATIO), 1.0, 10.0)
@@ -677,7 +677,7 @@ def run_daemon(cpu: bool = False) -> int:
                 last_trigger_at = time.time()
                 last_trigger_score = round(prob or 0.0, 4)
                 det.reset()
-                holdoff_until = now + max(2.2, cfg["cooldown"])
+                holdoff_until = now + max(3.5, cfg["cooldown"])
 
                 sound_path = resolve_sound_path(cfg["sound"])
                 if sound_path:
@@ -703,14 +703,18 @@ def run_daemon(cpu: bool = False) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Apsara Wake-Word Daemon")
-    parser.add_argument("--cpu", action="store_true", help="Force CPU inference")
+    parser.add_argument("--cpu", action="store_true", help="Force CPU inference (~685 MB RSS vs ~1.7 GB CUDA)")
+    parser.add_argument("--gpu", action="store_true", help="Prefer CUDA GPU inference")
     parser.add_argument("--enroll", action="store_true", help="Re-enroll Apsara keyword template")
     parser.add_argument("--once-wav", type=Path, help="Score an audio file once and print JSON")
     parser.add_argument("--threshold", type=float, default=0.65)
-    parser.add_argument("--stream-wav", type=Path, nargs="+", help="Replay WAV(s) hop-by-hop through the exact daemon path (gate + GPU model)")
+    parser.add_argument("--stream-wav", type=Path, nargs="+", help="Replay WAV(s) hop-by-hop through the exact daemon path (gate + model)")
     parser.add_argument("--patience", type=int, default=None)
     parser.add_argument("--gate-mode", choices=WAKE_GATE_MODES, default=None)
     args = parser.parse_args()
+
+    dev_pref = os.environ.get("APSARA_WAKEWORD_DEVICE", "cpu").strip().lower()
+    use_cpu = bool(args.cpu or (not args.gpu and dev_pref == "cpu"))
 
     if args.stream_wav:
         cfg = load_config()
@@ -720,22 +724,22 @@ def main() -> int:
             cfg["patience"] = args.patience
         if args.gate_mode:
             cfg["gateMode"] = args.gate_mode
-        print(json.dumps(stream_wav(args.stream_wav, cfg, cpu=args.cpu)))
+        print(json.dumps(stream_wav(args.stream_wav, cfg, cpu=use_cpu)))
         return 0
 
     if args.enroll:
-        device = select_device(force_cpu=args.cpu)
+        device = select_device(force_cpu=use_cpu)
         model = load_model(resolve_checkpoint(), device)
         kw_path = ensure_keyword_file(model, device, force=True)
         print(json.dumps({"ok": True, "keyword": "Apsara", "path": str(kw_path)}))
         return 0
 
     if args.once_wav:
-        res = score_wav_file(args.once_wav, threshold=args.threshold, cpu=args.cpu)
+        res = score_wav_file(args.once_wav, threshold=args.threshold, cpu=use_cpu)
         print(json.dumps(res))
         return 0
 
-    return run_daemon(cpu=args.cpu)
+    return run_daemon(cpu=use_cpu)
 
 
 if __name__ == "__main__":

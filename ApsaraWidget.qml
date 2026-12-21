@@ -47,6 +47,9 @@ Item {
 
   property bool wakewordEnabled: true
   property bool wakewordGreeting: true
+  property bool wakewordRunning: false
+  property bool wakewordPaused: false
+  property string wakewordReason: ""
   property string wakewordSound: "play.wav"
   property real wakewordThreshold: 0.65
   property var wakewordSounds: [
@@ -456,6 +459,11 @@ Item {
           if (msg.wakeword.config.threshold !== undefined) root.wakewordThreshold = Number(msg.wakeword.config.threshold)
         }
         if (msg.wakeword.sounds) root.wakewordSounds = msg.wakeword.sounds
+        if (msg.wakeword.status) {
+          root.wakewordRunning = Boolean(msg.wakeword.status.running)
+          root.wakewordPaused = Boolean(msg.wakeword.status.paused)
+          root.wakewordReason = String(msg.wakeword.status.reason || "")
+        }
       }
     } else if (ev === "voice_state") {
       root.voiceConnected = Boolean(msg.connected)
@@ -517,6 +525,11 @@ Item {
         if (msg.config.threshold !== undefined) root.wakewordThreshold = Number(msg.config.threshold)
       }
       if (msg.sounds) root.wakewordSounds = msg.sounds
+      if (msg.status) {
+        root.wakewordRunning = Boolean(msg.status.running)
+        root.wakewordPaused = Boolean(msg.status.paused)
+        root.wakewordReason = String(msg.status.reason || "")
+      }
     } else if (ev === "close_widget") {
       root.showTranscriptCard = false
       root.transcriptExpanded = false
@@ -955,21 +968,42 @@ Item {
                       Layout.fillWidth: true
                       height: Commons.Style.space(26)
                       radius: Math.max(4, root.panelRadius - 4)
-                      color: root.wakewordEnabled ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.06)
+                      color: {
+                        if (!root.wakewordEnabled) return Qt.rgba(1, 1, 1, 0.06)
+                        if (root.wakewordRunning && !root.wakewordPaused) return Commons.Color.accent
+                        if (root.wakewordRunning || root.wakewordReason === "starting") return Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.32)
+                        return Qt.rgba(245 / 255, 158 / 255, 11 / 255, 0.24)
+                      }
+                      border.width: root.wakewordEnabled && !root.wakewordRunning && root.wakewordReason !== "starting" ? 1 : 0
+                      border.color: Qt.rgba(245 / 255, 158 / 255, 11 / 255, 0.7)
                       Text {
                         anchors.centerIn: parent
-                        text: root.wakewordEnabled ? "Wake: ON" : "Wake: OFF"
+                        text: {
+                          if (!root.wakewordEnabled) return "Wake: OFF"
+                          if (root.wakewordRunning && !root.wakewordPaused) return "Wake: Listening"
+                          if (root.wakewordRunning && root.wakewordPaused) return "Wake: Paused"
+                          if (root.wakewordReason === "starting") return "Wake: Starting..."
+                          return "Wake: Inactive (Tap)"
+                        }
                         textFormat: Text.PlainText
                         font.family: Commons.Style.font.family
                         font.pixelSize: Commons.Style.font.bodySmall
-                        color: root.wakewordEnabled ? Commons.Color.background : root.surfaceText
+                        color: (root.wakewordEnabled && root.wakewordRunning && !root.wakewordPaused) ? Commons.Color.background : root.surfaceText
                       }
                       MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                          var nextVal = !root.wakewordEnabled
+                          // If config says enabled yet the daemon isn't running, tapping starts the daemon instead of turning Wake OFF.
+                          var nextVal = (root.wakewordEnabled && !root.wakewordRunning && root.wakewordReason !== "starting")
+                            ? true
+                            : !root.wakewordEnabled
                           root.wakewordEnabled = nextVal
+                          root.wakewordReason = nextVal ? "starting" : "stopped"
+                          if (!nextVal) {
+                            root.wakewordRunning = false
+                            root.wakewordPaused = false
+                          }
                           root.sendCtl({ cmd: "set_wakeword", config: { enabled: nextVal } })
                         }
                       }
