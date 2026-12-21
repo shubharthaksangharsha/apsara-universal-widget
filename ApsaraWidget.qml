@@ -60,6 +60,9 @@ Item {
   property string audioSpeakerLabel: ""
   property string voiceMicLabel: ""
   property bool aecActive: false
+  property bool audioDucking: true
+  property int duckVolumePct: 20
+  property int duckedCount: 0
   property var audioSources: []
   property var audioSinks: []
   property var wakewordSounds: [
@@ -453,6 +456,8 @@ Item {
           root.thinkingLevel = msg.live.config.thinkingLevel || root.thinkingLevel
           if (msg.live.config.includeThoughts !== undefined) root.includeThoughts = Boolean(msg.live.config.includeThoughts)
           if (msg.live.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.live.config.proactiveAudio)
+          if (msg.live.config.audioDucking !== undefined) root.audioDucking = Boolean(msg.live.config.audioDucking)
+          if (msg.live.config.duckVolumePct !== undefined) root.duckVolumePct = Number(msg.live.config.duckVolumePct)
         }
         if (msg.live.models) root.liveModels = msg.live.models
         if (msg.live.cuModels) root.cuModels = msg.live.cuModels
@@ -484,6 +489,9 @@ Item {
         root.audioSpeakerLabel = String(msg.audio.defaultSinkLabel || "")
         root.voiceMicLabel = String(msg.audio.voiceMicLabel || "")
         root.aecActive = Boolean(msg.audio.aecActive)
+        if (msg.audio.duckingEnabled !== undefined) root.audioDucking = Boolean(msg.audio.duckingEnabled)
+        if (msg.audio.duckVolumePct !== undefined) root.duckVolumePct = Number(msg.audio.duckVolumePct)
+        if (msg.audio.duckedCount !== undefined) root.duckedCount = Number(msg.audio.duckedCount)
         if (msg.audio.sources) root.audioSources = msg.audio.sources
         if (msg.audio.sinks) root.audioSinks = msg.audio.sinks
       }
@@ -522,6 +530,8 @@ Item {
       root.thinkingLevel = msg.config.thinkingLevel || root.thinkingLevel
       if (msg.config.includeThoughts !== undefined) root.includeThoughts = Boolean(msg.config.includeThoughts)
       if (msg.config.proactiveAudio !== undefined) root.proactiveAudio = Boolean(msg.config.proactiveAudio)
+      if (msg.config.audioDucking !== undefined) root.audioDucking = Boolean(msg.config.audioDucking)
+      if (msg.config.duckVolumePct !== undefined) root.duckVolumePct = Number(msg.config.duckVolumePct)
       if (msg.config.activeModel) root.activeModel = msg.config.activeModel
       if (msg.cuModels) root.cuModels = msg.cuModels
     } else if (ev === "interaction_status") {
@@ -561,6 +571,9 @@ Item {
       root.audioSpeakerLabel = String(msg.audio.defaultSinkLabel || "")
       root.voiceMicLabel = String(msg.audio.voiceMicLabel || "")
       root.aecActive = Boolean(msg.audio.aecActive)
+      if (msg.audio.duckingEnabled !== undefined) root.audioDucking = Boolean(msg.audio.duckingEnabled)
+      if (msg.audio.duckVolumePct !== undefined) root.duckVolumePct = Number(msg.audio.duckVolumePct)
+      if (msg.audio.duckedCount !== undefined) root.duckedCount = Number(msg.audio.duckedCount)
       if (msg.audio.sources) root.audioSources = msg.audio.sources
       if (msg.audio.sinks) root.audioSinks = msg.audio.sinks
     } else if (ev === "close_widget") {
@@ -1014,7 +1027,11 @@ Item {
                         text: {
                           if (!root.wakewordEnabled) return "Wake: OFF"
                           if (root.wakewordRunning && !root.wakewordPaused) return "Wake: Listening"
-                          if (root.wakewordRunning && root.wakewordPaused) return "Wake: Paused"
+                          if (root.wakewordRunning && root.wakewordPaused) {
+                            if (root.wakewordReason === "voice_active") return "Wake: Paused (Voice)"
+                            if (root.wakewordReason === "cooldown") return "Wake: Cooldown"
+                            return "Wake: Paused"
+                          }
                           if (root.wakewordReason === "starting") return "Wake: Starting..."
                           return "Wake: Inactive (Tap)"
                         }
@@ -1179,6 +1196,73 @@ Item {
                         font.family: Commons.Style.font.family
                         font.pixelSize: Commons.Style.font.caption
                         color: root.surfaceText
+                      }
+                      Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: "Ducking: " + (root.audioDucking
+                          ? (root.duckVolumePct + "% target" + (root.voiceConnected || root.voiceConnecting ? (" · " + root.duckedCount + " app" + (root.duckedCount === 1 ? "" : "s") + " ducked") : " (when Voice active)"))
+                          : "OFF")
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
+                        color: (root.audioDucking && root.duckedCount > 0) ? Commons.Color.accent : Commons.Color.muted
+                      }
+                    }
+                  }
+
+                  RowLayout {
+                    width: parent.width
+                    spacing: Commons.Style.space(5)
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: Commons.Style.space(24)
+                      radius: Math.max(4, root.panelRadius - 4)
+                      color: root.audioDucking ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.22) : Qt.rgba(1, 1, 1, 0.05)
+                      border.width: 1
+                      border.color: root.audioDucking ? Commons.Color.accent : root.surfaceBorder
+                      Text {
+                        anchors.centerIn: parent
+                        text: root.audioDucking ? ("Duck: ON (" + root.duckVolumePct + "%)") : "Duck: OFF"
+                        textFormat: Text.PlainText
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
+                        color: root.surfaceText
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                          var nextDuck = !root.audioDucking
+                          root.audioDucking = nextDuck
+                          root.sendCtl({ cmd: "set_live_config", reconnect: false, config: { audioDucking: nextDuck } })
+                        }
+                      }
+                    }
+                    Repeater {
+                      model: [10, 20, 35, 50]
+                      delegate: Rectangle {
+                        width: Commons.Style.space(38)
+                        height: Commons.Style.space(24)
+                        radius: Math.max(4, root.panelRadius - 4)
+                        color: (root.audioDucking && root.duckVolumePct === modelData) ? Commons.Color.accent : Qt.rgba(1, 1, 1, 0.05)
+                        Text {
+                          anchors.centerIn: parent
+                          text: modelData + "%"
+                          textFormat: Text.PlainText
+                          font.family: Commons.Style.font.family
+                          font.pixelSize: Commons.Style.font.caption
+                          color: (root.audioDucking && root.duckVolumePct === modelData) ? Commons.Color.background : root.surfaceText
+                        }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: {
+                            root.audioDucking = true
+                            root.duckVolumePct = modelData
+                            root.sendCtl({ cmd: "set_live_config", reconnect: false, config: { audioDucking: true, duckVolumePct: modelData } })
+                          }
+                        }
                       }
                     }
                   }

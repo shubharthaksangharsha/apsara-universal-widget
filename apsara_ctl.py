@@ -249,6 +249,7 @@ class SimpleWebSocket:
 # ==================== Audio & Wayland Vision Daemon ====================
 
 VOICE_ACTIVE_FLAG = "/tmp/apsara-voice-active"
+DUCK_STATE_PATH = "/tmp/apsara-duck-state.json"
 
 
 def pcm16_rms_level(pcm_bytes: bytes) -> float:
@@ -283,6 +284,7 @@ class ApsaraDaemon:
         self.play_proc: subprocess.Popen | None = None
         self.state_lock = threading.Lock()
         self.aec_lock = threading.Lock()
+        self.duck_lock = threading.Lock()
         self.play_lock = threading.Lock()
         self.play_queue: deque[tuple[int, bytes]] = deque(maxlen=400)
         self.play_event = threading.Event()
@@ -291,6 +293,9 @@ class ApsaraDaemon:
         self.is_playing_audio = False
         self.aec_module_id: str | None = None
         self.aec_source_name: str | None = None
+        self.duck_enabled: bool = True
+        self.duck_pct: int = 20
+        self._ducked_streams: dict[int, list[int]] = {}
         self.last_mic_emit = 0.0
         self.last_spk_emit = 0.0
         self.speaking_until = 0.0
@@ -306,6 +311,8 @@ class ApsaraDaemon:
         self._mon_cache_ts = 0.0
         self._mon_cache_name: str | None = None
         self._mon_cache_scale: str | None = None
+        if os.path.exists(DUCK_STATE_PATH) and not os.path.exists(VOICE_ACTIVE_FLAG):
+            self._spawn(self._restore_orphaned_duck)
 
     @staticmethod
     def _cu_signature(cu: dict | None) -> tuple:
@@ -437,6 +444,9 @@ class ApsaraDaemon:
             "defaultSinkLabel": def_sink_label,
             "voiceMicLabel": voice_mic_label,
             "aecActive": bool(self.aec_module_id and self.voice_active),
+            "duckingEnabled": self.duck_enabled,
+            "duckVolumePct": self.duck_pct,
+            "duckedCount": len(self._ducked_streams),
             "sources": sources,
             "sinks": sinks,
         }
@@ -450,9 +460,144 @@ class ApsaraDaemon:
             aud.get("defaultSink") or "",
             aud.get("voiceMicLabel") or "",
             bool(aud.get("aecActive")),
+            bool(aud.get("duckingEnabled")),
+            int(aud.get("duckVolumePct") or 20),
+            int(aud.get("duckedCount") or 0),
             tuple((s.get("name"), bool(s.get("active"))) for s in (aud.get("sources") or [])),
             tuple((s.get("name"), bool(s.get("active"))) for s in (aud.get("sinks") or [])),
         )
+
+    def _is_own_or_internal_sink_input(self, si: dict) -> bool:
+        props = si.get("properties") or {}
+        proc = self.play_proc
+        if proc and str(props.get("application.process.id") or "") == str(proc.pid):
+            return True
+        media_name = str(props.get("media.name") or "").lower()
+        app_name = str(props.get("application.name") or "").lower()
+        node_name = str(props.get("node.name") or "").lower()
+        if "apsara" in media_name or "apsara" in app_name or "apsara" in node_name:
+            return True
+        if app_name in ("paplay", "pw-play", "aplay") and any(
+            w in media_name for w in ("toast.wav", "play.wav", "chime_play.wav")
+        ):
+            return True
+        return False
+
+    def _save_duck_state_locked(self) -> None:
+        try:
+            if self._ducked_streams:
+                tmp = DUCK_STATE_PATH + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump({str(k): v for k, v in self._ducked_streams.items()}, fh)
+                os.replace(tmp, DUCK_STATE_PATH)
+            elif os.path.exists(DUCK_STATE_PATH):
+                os.unlink(DUCK_STATE_PATH)
+        except Exception:
+            pass
+
+    def _restore_orphaned_duck(self) -> None:
+        try:
+            with open(DUCK_STATE_PATH, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+        except Exception:
+            saved = None
+        if isinstance(saved, dict) and shutil.which("pactl"):
+            for k, vols in saved.items():
+                if not str(k).isdigit() or not isinstance(vols, list) or not vols:
+                    continue
+                try:
+                    subprocess.run(
+                        ["pactl", "set-sink-input-volume", str(k), *[str(int(v)) for v in vols]],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.0,
+                    )
+                except Exception:
+                    pass
+        try:
+            if os.path.exists(DUCK_STATE_PATH):
+                os.unlink(DUCK_STATE_PATH)
+        except Exception:
+            pass
+
+    def _apply_ducking(self) -> None:
+        if not self.duck_enabled or not self.voice_active or not shutil.which("pactl"):
+            return
+        with self.duck_lock:
+            if not self.duck_enabled or not self.voice_active:
+                return
+            sink_inputs = self._pactl_json(["list", "sink-inputs"]) or []
+            target_cap = max(3277, min(58982, int(round(65536 * (self.duck_pct / 100.0)))))
+            live_ids: set[int] = set()
+            changed = False
+
+            for si in sink_inputs:
+                if not isinstance(si, dict):
+                    continue
+                idx = si.get("index")
+                if not isinstance(idx, int):
+                    continue
+                live_ids.add(idx)
+                if self._is_own_or_internal_sink_input(si):
+                    continue
+                vol_map = si.get("volume") or {}
+                if not isinstance(vol_map, dict) or not vol_map:
+                    continue
+                cur_vols = [
+                    int(v["value"])
+                    for v in vol_map.values()
+                    if isinstance(v, dict) and isinstance(v.get("value"), (int, float))
+                ]
+                if not cur_vols:
+                    continue
+
+                orig_vols = self._ducked_streams.get(idx)
+                if orig_vols is None:
+                    if max(cur_vols) <= target_cap:
+                        continue
+                    orig_vols = list(cur_vols)
+                    self._ducked_streams[idx] = orig_vols
+                    changed = True
+
+                desired = [min(v, target_cap) for v in orig_vols]
+                if cur_vols != desired:
+                    try:
+                        subprocess.run(
+                            ["pactl", "set-sink-input-volume", str(idx), *[str(v) for v in desired]],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=1.0,
+                        )
+                    except Exception:
+                        pass
+
+            stale = [k for k in self._ducked_streams if k not in live_ids]
+            for k in stale:
+                self._ducked_streams.pop(k, None)
+                changed = True
+
+            if changed or self._ducked_streams:
+                self._save_duck_state_locked()
+
+    def _restore_ducked_streams(self) -> None:
+        with self.duck_lock:
+            items = list(self._ducked_streams.items())
+            self._ducked_streams.clear()
+            self._save_duck_state_locked()
+        if not items or not shutil.which("pactl"):
+            return
+        for idx, orig_vols in items:
+            if not orig_vols:
+                continue
+            try:
+                subprocess.run(
+                    ["pactl", "set-sink-input-volume", str(idx), *[str(int(v)) for v in orig_vols]],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.0,
+                )
+            except Exception:
+                pass
 
     def _unload_stale_aec_modules(self) -> None:
         try:
@@ -712,6 +857,13 @@ class ApsaraDaemon:
         self._spawn(self._ws_read_loop, seq, ws)
         self._spawn(self._mic_loop, seq, ws)
         self._spawn(self._screen_loop, seq, ws)
+        if self.duck_enabled:
+            self._apply_ducking()
+            if self.ui_open:
+                aud = self._query_audio_state()
+                self._audio_sig = self._audio_signature(aud)
+                emit({"event": "audio_state", "audio": aud})
+        self.poll_wake.set()
 
     def stop_voice(self, sync: bool = False) -> None:
         with self.state_lock:
@@ -756,6 +908,7 @@ class ApsaraDaemon:
             self._stop_playback()
             with self.aec_lock:
                 self._cleanup_aec()
+            self._restore_ducked_streams()
             if self.ui_open:
                 aud = self._query_audio_state()
                 self._audio_sig = self._audio_signature(aud)
@@ -801,6 +954,13 @@ class ApsaraDaemon:
                     cfg = msg.get("config") or {}
                     if "proactiveVideo" in cfg:
                         self.proactive_video = bool(cfg.get("proactiveVideo"))
+                    if "audioDucking" in cfg:
+                        self.duck_enabled = bool(cfg.get("audioDucking"))
+                    if "duckVolumePct" in cfg:
+                        try:
+                            self.duck_pct = max(5, min(90, int(cfg.get("duckVolumePct"))))
+                        except Exception:
+                            pass
                     emit({
                         "event": "live_config",
                         "config": cfg,
@@ -1036,6 +1196,15 @@ class ApsaraDaemon:
             automation_state = auto_res.get("automation") or {}
             wakeword_cfg = wakeword if wakeword.get("success") else None
 
+        if isinstance(live_cfg, dict) and isinstance(live_cfg.get("config"), dict):
+            lc = live_cfg["config"]
+            if "audioDucking" in lc:
+                self.duck_enabled = bool(lc.get("audioDucking"))
+            if "duckVolumePct" in lc:
+                try:
+                    self.duck_pct = max(5, min(90, int(lc.get("duckVolumePct"))))
+                except Exception:
+                    pass
         audio_state = self._query_audio_state()
         self._cu_sig = self._cu_signature(automation_state)
         self._wake_sig = self._wakeword_signature(wakeword_cfg)
@@ -1165,9 +1334,31 @@ class ApsaraDaemon:
                 self._spawn(ws.send_json, {"type": "activity_end"})
         elif cmd == "set_live_config":
             patch = msg.get("config") or {}
-            reconnect = msg.get("reconnect", True)
+            no_reconnect_keys = {"cuModel", "audioDucking", "duckVolumePct"}
+            if "audioDucking" in patch:
+                self.duck_enabled = bool(patch.get("audioDucking"))
+            if "duckVolumePct" in patch:
+                try:
+                    self.duck_pct = max(5, min(90, int(patch.get("duckVolumePct"))))
+                except Exception:
+                    pass
+            has_live_change = any(k not in no_reconnect_keys for k in patch.keys())
+            reconnect = bool(msg.get("reconnect", True)) and has_live_change
             def _update_live():
                 res = http_json("POST", "/api/live/config", patch)
+                if self.voice_active:
+                    if self.duck_enabled:
+                        self._apply_ducking()
+                    else:
+                        self._restore_ducked_streams()
+                    if self.ui_open:
+                        aud = self._query_audio_state()
+                        self._audio_sig = self._audio_signature(aud)
+                        emit({"event": "audio_state", "audio": aud})
+                elif self.ui_open and ("audioDucking" in patch or "duckVolumePct" in patch):
+                    aud = self._query_audio_state()
+                    self._audio_sig = self._audio_signature(aud)
+                    emit({"event": "audio_state", "audio": aud})
                 ws = self.ws
                 if ws and not ws.closed:
                     try:
@@ -1228,7 +1419,22 @@ class ApsaraDaemon:
             cu_running = False
             offline_streak = 0
             while self.running:
-                if self.voice_active or (not self.ui_open and not cu_running):
+                if self.voice_active:
+                    wait_s = 2.0 if self.duck_enabled else 10.0
+                    if self.poll_wake.wait(timeout=wait_s):
+                        self.poll_wake.clear()
+                    if not self.running:
+                        break
+                    if self.voice_active and self.duck_enabled:
+                        self._apply_ducking()
+                        if self.ui_open:
+                            aud = self._query_audio_state()
+                            asig = self._audio_signature(aud)
+                            if asig != self._audio_sig:
+                                self._audio_sig = asig
+                                emit({"event": "audio_state", "audio": aud})
+                    continue
+                if not self.ui_open and not cu_running:
                     self.poll_wake.wait(timeout=10.0)
                     self.poll_wake.clear()
                     continue

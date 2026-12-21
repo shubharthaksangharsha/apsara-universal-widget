@@ -91,7 +91,15 @@ let serverLiveConfig = {
   defaultScheduling: 'WHEN_IDLE',
   proactiveAudio: true,
   proactiveVideo: false,
+  audioDucking: true,
+  duckVolumePct: 20,
 };
+
+function clampDuckPct(v, fallback = 20) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(5, Math.min(90, Math.round(n)));
+}
 
 function loadServerLiveConfig() {
   try {
@@ -101,6 +109,8 @@ function loadServerLiveConfig() {
       serverLiveConfig = { ...serverLiveConfig, ...saved };
       serverLiveConfig.model = normalizeLiveModelId(serverLiveConfig.model);
       serverLiveConfig.cuModel = normalizeCuModelId(serverLiveConfig.cuModel);
+      serverLiveConfig.audioDucking = serverLiveConfig.audioDucking !== false;
+      serverLiveConfig.duckVolumePct = clampDuckPct(serverLiveConfig.duckVolumePct, 20);
     }
   } catch {
     // Ignore malformed config
@@ -111,6 +121,8 @@ function saveServerLiveConfig(patch = {}) {
   serverLiveConfig = { ...serverLiveConfig, ...patch };
   serverLiveConfig.model = normalizeLiveModelId(serverLiveConfig.model);
   serverLiveConfig.cuModel = normalizeCuModelId(serverLiveConfig.cuModel);
+  serverLiveConfig.audioDucking = serverLiveConfig.audioDucking !== false;
+  serverLiveConfig.duckVolumePct = clampDuckPct(serverLiveConfig.duckVolumePct, 20);
   try {
     fs.mkdirSync(path.dirname(LIVE_CONFIG_PATH), { recursive: true });
     fs.writeFileSync(LIVE_CONFIG_PATH, JSON.stringify(serverLiveConfig, null, 2), 'utf8');
@@ -847,7 +859,8 @@ function createAutomationBackend({
             const updated = manager.updateConfig(patch);
             const saved = saveServerLiveConfig(patch);
             safeSend({ type: 'live_config', config: { ...updated, cuModel: saved.cuModel } });
-            const requiresReconnect = Object.keys(patch).some((k) => k !== 'cuModel');
+            const noReconnectKeys = new Set(['cuModel', 'audioDucking', 'duckVolumePct']);
+            const requiresReconnect = Object.keys(patch).some((k) => !noReconnectKeys.has(k));
             if (message.reconnect !== false && requiresReconnect) {
               manager.disconnect();
               manager.systemInstruction = AUTOMATION_SYSTEM_PROMPT;
