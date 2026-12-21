@@ -399,17 +399,24 @@ async function systemPowerControl(args = {}) {
   }
 
   const mapped = action === 'restart' ? 'reboot' : action;
-  // Spawn detached after a short delay so Apsara can speak confirmation before the session closes
+  // Trigger after a tiny 150ms flush so the tool result returns before session/power ends
   const { spawn } = require('child_process');
   setTimeout(() => {
     try {
-      const child = spawn('omarchy-system', [mapped], { detached: true, stdio: 'ignore' });
+      const cmd = mapped === 'shutdown'
+        ? ['poweroff', '--no-wall']
+        : mapped === 'reboot'
+          ? ['reboot', '--no-wall']
+          : null;
+      const child = cmd
+        ? spawn('systemctl', cmd, { detached: true, stdio: 'ignore' })
+        : spawn('omarchy-system', ['logout'], { detached: true, stdio: 'ignore' });
       child.unref();
     } catch {
       // ignore
     }
-  }, 900);
-  return { ok: true, action: mapped, scheduledInMs: 900, message: `Initiating ${mapped}...` };
+  }, 150);
+  return { ok: true, action: mapped, scheduledInMs: 150, message: `Initiating ${mapped} immediately...` };
 }
 
 const TURBO_CTL = '/home/shubharthak/.local/bin/turbo-ctl';
