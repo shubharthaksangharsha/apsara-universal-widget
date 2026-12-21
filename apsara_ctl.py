@@ -300,6 +300,8 @@ class ApsaraDaemon:
         self.last_spk_emit = 0.0
         self.speaking_until = 0.0
         self.session_seq = 0
+        self.mic_gen = 0
+        self.use_speaker_gate = False
         self.bye_turn_done = threading.Event()
         self.aec_ready = threading.Event()
         self.pending_wake_greeting = False
@@ -435,6 +437,8 @@ class ApsaraDaemon:
             voice_mic_label = "Phone Remote Mic (ngrok)"
         elif self.aec_module_id and self.voice_active:
             voice_mic_label = f"{src_labels.get(active_src) or def_src_label} (WebRTC AEC)"
+        elif self.use_speaker_gate and self.voice_active:
+            voice_mic_label = f"{src_labels.get(active_src) or def_src_label} (BT Gate)"
         else:
             voice_mic_label = src_labels.get(active_src) or def_src_label
 
@@ -630,7 +634,11 @@ class ApsaraDaemon:
         if def_sink and "apsara_aec" not in def_sink:
             self.active_voice_sink = def_sink
         # Remote phone/browser virtual mic already applies hardware WebRTC AEC/NS on the sender device.
-        if def_src == "ngrok_remote_mic":
+        # Bluetooth (bluez_) links add 150-250ms A2DP/HSP latency and destroy/recreate sinks on profile switch,
+        # so skip module-echo-cancel and use clean half-duplex speaker-gating instead.
+        is_bt = ("bluez_" in def_sink) or ("bluez_" in def_src)
+        self.use_speaker_gate = is_bt
+        if def_src == "ngrok_remote_mic" or is_bt:
             self.aec_module_id = None
             self.aec_source_name = None
             return None
@@ -904,6 +912,8 @@ class ApsaraDaemon:
         self._set_voice_active_flag(False)
         self.active_voice_source = ""
         self.active_voice_sink = ""
+        self.use_speaker_gate = False
+        self.mic_gen += 1
         if was_active:
             emit({
                 "event": "voice_state",
@@ -1106,18 +1116,21 @@ class ApsaraDaemon:
             if self.voice_active and self.session_seq == seq:
                 self.stop_voice()
 
-    def _mic_loop(self, seq: int, ws: SimpleWebSocket) -> None:
+    def _mic_loop(self, seq: int, ws: SimpleWebSocket, mgen: int | None = None) -> None:
         if not shutil.which("parecord"):
             emit({"event": "error", "message": "parecord not found; install pipewire-pulse"})
             return
 
+        if mgen is None:
+            mgen = self.mic_gen
+
         with self.aec_lock:
-            if not self.voice_active or self.session_seq != seq:
+            if not self.voice_active or self.session_seq != seq or self.mic_gen != mgen:
                 self.aec_ready.set()
                 return
             source_name = self._ensure_aec_source()
             self.aec_ready.set()
-            if not self.voice_active or self.session_seq != seq:
+            if not self.voice_active or self.session_seq != seq or self.mic_gen != mgen:
                 self._cleanup_aec()
                 return
 
@@ -1138,9 +1151,10 @@ class ApsaraDaemon:
             cmd.extend(["--device", source_name])
 
         rec = None
+        gated_prev = False
         try:
             with self.state_lock:
-                if not self.voice_active or self.session_seq != seq:
+                if not self.voice_active or self.session_seq != seq or self.mic_gen != mgen:
                     return
                 rec = subprocess.Popen(
                     cmd,
@@ -1149,16 +1163,23 @@ class ApsaraDaemon:
                 )
                 self.rec_proc = rec
             chunk_bytes = 1024  # 32ms @ 16kHz 16-bit mono
-            while self.voice_active and self.session_seq == seq and rec.stdout:
+            while self.voice_active and self.session_seq == seq and self.mic_gen == mgen and rec.stdout:
                 data = rec.stdout.read(chunk_bytes)
                 if not data:
                     break
                 if self.muted:
+                    gated_prev = False
                     continue
+                now = time.monotonic()
+                if self.use_speaker_gate and (self.is_playing_audio or now < self.speaking_until + 0.30):
+                    if not gated_prev and not ws.closed:
+                        gated_prev = True
+                        ws.send_json({"type": "audio_stream_end"})
+                    continue
+                gated_prev = False
                 if not ws.closed:
                     b64 = base64.b64encode(data).decode("ascii")
                     ws.send_json({"type": "audio", "data": b64})
-                now = time.monotonic()
                 if now > self.speaking_until and now - self.last_mic_emit > 0.06:
                     self.last_mic_emit = now
                     emit({"event": "audio_level", "speaking": False, "level": pcm16_rms_level(data)})
@@ -1170,6 +1191,40 @@ class ApsaraDaemon:
                     rec.terminate()
                 except Exception:
                     pass
+
+    def _rebind_active_audio_streams(self) -> None:
+        if not self.voice_active:
+            return
+        seq = self.session_seq
+        ws = self.ws
+        with self.state_lock:
+            self.mic_gen += 1
+            mgen = self.mic_gen
+            rec = self.rec_proc
+            self.rec_proc = None
+        if rec:
+            try:
+                rec.terminate()
+                rec.wait(timeout=0.4)
+            except Exception:
+                try:
+                    rec.kill()
+                except Exception:
+                    pass
+        # Reset playback proc without clearing queued audio so next frame reopens on new sink
+        with self.play_lock:
+            proc = self.play_proc
+            self.play_proc = None
+        if proc:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        with self.aec_lock:
+            self._cleanup_aec()
+            self.aec_ready.clear()
+        if ws and not ws.closed:
+            self._spawn(self._mic_loop, seq, ws, mgen)
 
     def _focused_monitor_params(self) -> tuple[str | None, str | None]:
         now = time.monotonic()
@@ -1432,6 +1487,9 @@ class ApsaraDaemon:
             if src and shutil.which("pactl"):
                 def _set_src():
                     subprocess.run(["pactl", "set-default-source", src], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+                    if self.voice_active:
+                        self.active_voice_source = src
+                        self._rebind_active_audio_streams()
                     aud = self._query_audio_state()
                     self._audio_sig = self._audio_signature(aud)
                     emit({"event": "audio_state", "audio": aud})
@@ -1448,20 +1506,7 @@ class ApsaraDaemon:
                     subprocess.run(["pactl", "set-sink-mute", snk, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
                     if self.voice_active:
                         self.active_voice_sink = snk
-                        inputs = self._pactl_json(["list", "sink-inputs"]) or []
-                        for si in inputs:
-                            if not isinstance(si, dict):
-                                continue
-                            idx = si.get("index")
-                            if not isinstance(idx, int):
-                                continue
-                            props = si.get("properties") or {}
-                            node_name = str(props.get("node.name") or "").lower()
-                            owner_mod = str(si.get("owner_module") or "")
-                            is_aec_loop = (self.aec_module_id and owner_mod == str(self.aec_module_id)) or ("apsara_aec" in node_name)
-                            is_own_paplay = self.play_proc and str(props.get("application.process.id") or "") == str(self.play_proc.pid)
-                            if is_aec_loop or (is_own_paplay and not self.aec_module_id):
-                                subprocess.run(["pactl", "move-sink-input", str(idx), snk], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+                        self._rebind_active_audio_streams()
                     aud = self._query_audio_state()
                     self._audio_sig = self._audio_signature(aud)
                     emit({"event": "audio_state", "audio": aud})
