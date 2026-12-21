@@ -1,5 +1,5 @@
 /**
- * Multi-API Key Pool & Per-Key / Per-Model Token Usage Tracker
+ * Multi-API Key Pool & Per-Key / Per-Model Token & Rate-Limit Tracker
  * Persisted to ~/.config/apsara-widget/api-keys.json
  */
 
@@ -12,8 +12,58 @@ const { resolveGeminiApiKey } = require('./models');
 const POOL_PATH = path.join(os.homedir(), '.config', 'apsara-widget', 'api-keys.json');
 const DEFAULT_DAILY_TOKEN_BUDGET = 1_000_000;
 
+const MODEL_RATE_LIMITS = {
+  'gemini-live-1': { label: 'Live 1', kind: 'Live', rpd: 20, tpm: 1_000_000 },
+  'gemini-live-duplex-1': { label: 'Duplex 1', kind: 'Live', rpd: 20, tpm: 1_000_000 },
+  'gemini-4-live': { label: '4 Live', kind: 'Live', rpd: 50, tpm: 1_000_000 },
+  'gemini-3.8-live-extended-thinking': { label: '3.8 Think', kind: 'Live', rpd: 50, tpm: 1_000_000 },
+  'gemini-3.8-live': { label: '3.8 Live', kind: 'Live', rpd: 50, tpm: 1_000_000 },
+  'gemini-3.1-flash-live-preview': { label: '3.1 Live', kind: 'Live', rpd: 100, tpm: 1_000_000 },
+  'gemini-3.5-flash-lite': { label: '3.5 Lite', kind: 'Agent', rpd: 1000, tpm: 1_000_000 },
+  'gemini-4-helium': { label: '4 Helium', kind: 'Agent', rpd: 500, tpm: 1_000_000 },
+  'gemini-4-hydrogen': { label: '4 Hydrogen', kind: 'Agent', rpd: 250, tpm: 1_000_000 },
+  'gemini-4-neon': { label: '4 Neon', kind: 'Agent', rpd: 100, tpm: 1_000_000 },
+  'gemini-4-carbon': { label: '4 Carbon', kind: 'Agent', rpd: 50, tpm: 1_000_000 },
+  'gemini-3.8-flash': { label: '3.8 Flash', kind: 'Agent', rpd: 250, tpm: 1_000_000 },
+  'gemini-4-argon': { label: '4 Argon', kind: 'Agent', rpd: 250, tpm: 1_000_000 },
+};
+
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
+}
+
+function nextUtcMidnightMs() {
+  const now = new Date();
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0);
+}
+
+function formatCountdown(targetMs) {
+  const diff = Math.max(0, Number(targetMs || 0) - Date.now());
+  if (diff <= 0) return 'now';
+  const totalSec = Math.floor(diff / 1000);
+  const d = Math.floor(totalSec / 86400);
+  const h = Math.floor((totalSec % 86400) / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m`;
+  return `${s}s`;
+}
+
+function parseRetryMs(errMsg = '') {
+  const s = String(errMsg || '');
+  const m = s.match(/retry in\s+(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/i);
+  if (m && (m[1] || m[2] || m[3] || m[4])) {
+    const ms =
+      (Number(m[1] || 0) * 86400 +
+        Number(m[2] || 0) * 3600 +
+        Number(m[3] || 0) * 60 +
+        Number(m[4] || 0)) *
+      1000;
+    if (ms > 0) return Math.round(ms);
+  }
+  return /per day/i.test(s) ? Math.max(60_000, nextUtcMidnightMs() - Date.now()) : 60_000;
 }
 
 function maskKey(key) {
@@ -58,7 +108,6 @@ class ApiKeyPool {
       // ignore malformed pool file
     }
 
-    // Seed from default env/file key if pool is empty
     const envKey = resolveGeminiApiKey();
     if (envKey && !this.keys.some((k) => k.key === envKey)) {
       const entry = this._normalizeEntry({
@@ -216,7 +265,13 @@ class ApiKeyPool {
 
     if (model) {
       const m = String(model);
-      const prev = target.usage.byModel[m] || { requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+      const prev = target.usage.byModel[m] || {
+        requests: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        exhaustedUntil: 0,
+      };
       prev.requests += reqInc;
       prev.inputTokens += inTok;
       prev.outputTokens += outTok;
@@ -226,14 +281,34 @@ class ApiKeyPool {
     this.saveSoon();
   }
 
-  markExhausted(apiKey, reason = '', cooldownMs = 60 * 60 * 1000) {
+  markExhausted(apiKey, reason = '', model = null, cooldownMs = null) {
     const target =
       (apiKey && this.keys.find((k) => k.key === apiKey)) ||
       this.getActiveEntry();
     if (!target) return null;
-    target.exhaustedUntil = Date.now() + cooldownMs;
+    this._rolloverIfNeeded(target);
+    const retryMs = cooldownMs || parseRetryMs(reason);
+    const until = Date.now() + retryMs;
+
+    if (model) {
+      const m = String(model);
+      const prev = target.usage.byModel[m] || {
+        requests: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        exhaustedUntil: 0,
+      };
+      prev.exhaustedUntil = until;
+      target.usage.byModel[m] = prev;
+    }
+
+    // Only mark the whole key exhausted if cooldown > 2m or no model specified
+    if (!model || retryMs >= 120_000) {
+      target.exhaustedUntil = until;
+    }
     target.lastError = String(reason || 'Rate limit / quota exhausted').slice(0, 140);
-    // Rotate to next available key if any
+
     const next = this.keys.find((k) => k.id !== target.id && k.exhaustedUntil <= Date.now());
     if (next) this.activeKeyId = next.id;
     this.saveNow();
@@ -242,6 +317,7 @@ class ApiKeyPool {
 
   getPublicSummary() {
     const now = Date.now();
+    const midnightMs = nextUtcMidnightMs();
     let totalTokensAll = 0;
     let totalRequestsAll = 0;
     const byModelAll = {};
@@ -253,16 +329,55 @@ class ApiKeyPool {
         ? 100
         : Math.min(100, Math.round((k.usage.totalTokens / Math.max(1, this.dailyTokenBudget)) * 100));
       const tier = exhausted || pct >= 90 ? 'red' : pct >= 65 ? 'yellow' : 'green';
+      const resetText = formatCountdown(exhausted ? k.exhaustedUntil : midnightMs);
       totalTokensAll += k.usage.totalTokens;
       totalRequestsAll += k.usage.requestsToday;
-      for (const [m, stats] of Object.entries(k.usage.byModel || {})) {
-        const agg = byModelAll[m] || { requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-        agg.requests += stats.requests || 0;
-        agg.inputTokens += stats.inputTokens || 0;
-        agg.outputTokens += stats.outputTokens || 0;
-        agg.totalTokens += stats.totalTokens || 0;
-        byModelAll[m] = agg;
+
+      const models = [];
+      const modelIds = new Set([...Object.keys(MODEL_RATE_LIMITS), ...Object.keys(k.usage.byModel || {})]);
+      for (const m of modelIds) {
+        const meta = MODEL_RATE_LIMITS[m] || {
+          label: m.replace('gemini-', ''),
+          kind: m.includes('live') ? 'Live' : 'Agent',
+          rpd: 100,
+          tpm: 1_000_000,
+        };
+        const st = k.usage.byModel[m] || { requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, exhaustedUntil: 0 };
+        const mExhausted = (st.exhaustedUntil || 0) > now;
+        const mPct = mExhausted
+          ? 100
+          : Math.min(100, Math.round(((st.requests || 0) / Math.max(1, meta.rpd)) * 100));
+        const mTier = mExhausted || mPct >= 90 ? 'red' : mPct >= 65 ? 'yellow' : 'green';
+        const remReq = mExhausted ? 0 : Math.max(0, meta.rpd - (st.requests || 0));
+
+        if ((st.requests || 0) > 0 || (st.totalTokens || 0) > 0 || mExhausted) {
+          models.push({
+            id: m,
+            label: meta.label,
+            kind: meta.kind,
+            requests: st.requests || 0,
+            rpdLimit: meta.rpd,
+            remainingReq: remReq,
+            inputTokens: st.inputTokens || 0,
+            outputTokens: st.outputTokens || 0,
+            totalTokens: st.totalTokens || 0,
+            pct: mPct,
+            tier: mTier,
+            exhausted: mExhausted,
+            resetText: formatCountdown(mExhausted ? st.exhaustedUntil : midnightMs),
+          });
+        }
+
+        if ((st.requests || 0) > 0 || (st.totalTokens || 0) > 0) {
+          const agg = byModelAll[m] || { requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+          agg.requests += st.requests || 0;
+          agg.inputTokens += st.inputTokens || 0;
+          agg.outputTokens += st.outputTokens || 0;
+          agg.totalTokens += st.totalTokens || 0;
+          byModelAll[m] = agg;
+        }
       }
+
       return {
         id: k.id,
         label: k.label,
@@ -270,10 +385,12 @@ class ApiKeyPool {
         active: k.id === this.activeKeyId,
         exhausted,
         exhaustedUntil: k.exhaustedUntil,
+        resetText,
         lastError: k.lastError,
         pct,
-        tier, // 'green' | 'yellow' | 'red'
+        tier,
         usage: k.usage,
+        models,
       };
     });
 
@@ -293,4 +410,5 @@ const apiKeyPool = new ApiKeyPool();
 module.exports = {
   ApiKeyPool,
   apiKeyPool,
+  MODEL_RATE_LIMITS,
 };

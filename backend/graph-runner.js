@@ -398,6 +398,9 @@ class GraphAutomationRunner {
           lastErr = err;
           if (err?.name === 'AbortError' || signal?.aborted) throw err;
           const msg = String(err?.message || '').toLowerCase();
+          if (/429|rate limit|quota/.test(msg)) {
+            apiKeyPool.markExhausted(apiKeyPool.getActiveKey(), err?.message || msg, candidateModel);
+          }
           // Fallback cleanly to pure computer_use if a model rejects mixing custom functions
           if (
             customEnabled &&

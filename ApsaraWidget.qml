@@ -1612,71 +1612,93 @@ Item {
                               }
                             }
 
-                            // Green (<65%), Yellow (65-89%), Red (>=90% / exhausted) quota bar
-                            Rectangle {
+                            // Green (<65%), Yellow (65-89%), Red (>=90% / exhausted) quota bar with 65% & 90% ticks
+                            Item {
                               width: parent.width
-                              height: 4
-                              radius: 2
-                              color: Qt.rgba(1, 1, 1, 0.10)
+                              height: 8
                               Rectangle {
-                                width: Math.max(4, parent.width * Math.min(1.0, Math.max(0.0, (modelData.pct || 0) / 100.0)))
-                                height: parent.height
-                                radius: 2
-                                color: modelData.tier === "red" ? "#ef4444" : (modelData.tier === "yellow" ? "#facc15" : "#34d399")
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width
+                                height: 5
+                                radius: 2.5
+                                color: Qt.rgba(1, 1, 1, 0.10)
+                                Rectangle {
+                                  width: Math.max(4, parent.width * Math.min(1.0, Math.max(0.0, (modelData.pct || 0) / 100.0)))
+                                  height: parent.height
+                                  radius: 2.5
+                                  color: modelData.tier === "red" ? "#ef4444" : (modelData.tier === "yellow" ? "#facc15" : "#34d399")
+                                }
+                              }
+                              // 65% yellow mark & 90% red mark
+                              Rectangle {
+                                x: parent.width * 0.65 - 1
+                                width: 2
+                                height: 8
+                                radius: 1
+                                color: "#facc15"
+                                opacity: 0.55
+                              }
+                              Rectangle {
+                                x: parent.width * 0.90 - 1
+                                width: 2
+                                height: 8
+                                radius: 1
+                                color: "#ef4444"
+                                opacity: 0.65
                               }
                             }
 
-                            // Per-key model usage sub-table
+                            // Agents-style per-model quota & reset countdown rows
                             Column {
                               width: parent.width
-                              spacing: 2
-                              readonly property var modelRows: {
-                                var bm = (modelData.usage && modelData.usage.byModel) ? modelData.usage.byModel : {}
-                                var rows = []
-                                for (var m in bm) {
-                                  var st = bm[m] || {}
-                                  var isLive = m.indexOf("live") !== -1
-                                  rows.push({
-                                    model: m.replace("gemini-", "").replace("-flash-live-preview", ""),
-                                    kind: isLive ? "Live" : "Agent",
-                                    inOut: (st.inputTokens || 0) + "/" + (st.outputTokens || 0),
-                                    total: String(st.totalTokens || 0),
-                                    reqs: String(st.requests || 0)
-                                  })
-                                }
-                                return rows
-                              }
+                              spacing: 3
+                              readonly property var modelRows: modelData.models || []
 
                               Text {
                                 visible: parent.modelRows.length === 0
-                                text: "No usage recorded today (" + ((modelData.usage && modelData.usage.totalTokens) || 0) + " tok)"
+                                text: "Ready · resets in " + (modelData.resetText || "24h") + " (" + ((modelData.usage && modelData.usage.totalTokens) || 0) + " tok)"
                                 textFormat: Text.PlainText
                                 font.family: Commons.Style.font.family
                                 font.pixelSize: 9
                                 color: Commons.Color.muted
                               }
 
-                              RowLayout {
-                                visible: parent.modelRows.length > 0
-                                width: parent.width
-                                spacing: 4
-                                Text { Layout.fillWidth: true; text: "Model"; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
-                                Text { Layout.preferredWidth: 34; text: "Type"; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
-                                Text { Layout.preferredWidth: 56; text: "In/Out"; horizontalAlignment: Text.AlignRight; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
-                                Text { Layout.preferredWidth: 38; text: "Total"; horizontalAlignment: Text.AlignRight; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
-                                Text { Layout.preferredWidth: 24; text: "Req"; horizontalAlignment: Text.AlignRight; font.pixelSize: 8; font.bold: true; color: Commons.Color.muted; textFormat: Text.PlainText }
-                              }
-
                               Repeater {
                                 model: parent.modelRows
                                 delegate: RowLayout {
                                   width: parent.width
-                                  spacing: 4
-                                  Text { Layout.fillWidth: true; elide: Text.ElideRight; text: modelData.model; font.pixelSize: 9; color: root.surfaceText; textFormat: Text.PlainText }
-                                  Text { Layout.preferredWidth: 34; text: modelData.kind; font.pixelSize: 9; color: modelData.kind === "Live" ? Commons.Color.accent : Commons.Color.muted; textFormat: Text.PlainText }
-                                  Text { Layout.preferredWidth: 56; text: modelData.inOut; horizontalAlignment: Text.AlignRight; font.pixelSize: 9; color: Commons.Color.muted; textFormat: Text.PlainText }
-                                  Text { Layout.preferredWidth: 38; text: modelData.total; horizontalAlignment: Text.AlignRight; font.pixelSize: 9; color: root.surfaceText; textFormat: Text.PlainText }
-                                  Text { Layout.preferredWidth: 24; text: modelData.reqs; horizontalAlignment: Text.AlignRight; font.pixelSize: 9; color: Commons.Color.muted; textFormat: Text.PlainText }
+                                  spacing: 6
+                                  Text {
+                                    Layout.preferredWidth: 68
+                                    elide: Text.ElideRight
+                                    text: modelData.label
+                                    font.family: Commons.Style.font.family
+                                    font.pixelSize: 9
+                                    color: modelData.kind === "Live" ? Commons.Color.accent : root.surfaceText
+                                    textFormat: Text.PlainText
+                                  }
+                                  Rectangle {
+                                    Layout.fillWidth: true
+                                    height: 4
+                                    radius: 2
+                                    color: Qt.rgba(1, 1, 1, 0.10)
+                                    Rectangle {
+                                      width: Math.max(3, parent.width * Math.min(1.0, Math.max(0.0, (modelData.pct || 0) / 100.0)))
+                                      height: parent.height
+                                      radius: 2
+                                      color: modelData.tier === "red" ? "#ef4444" : (modelData.tier === "yellow" ? "#facc15" : "#34d399")
+                                    }
+                                  }
+                                  Text {
+                                    Layout.preferredWidth: 82
+                                    horizontalAlignment: Text.AlignRight
+                                    elide: Text.ElideRight
+                                    text: modelData.remainingReq + "/" + modelData.rpdLimit + " · " + modelData.resetText
+                                    font.family: Commons.Style.font.family
+                                    font.pixelSize: 8
+                                    color: modelData.tier === "red" ? "#fca5a5" : Commons.Color.muted
+                                    textFormat: Text.PlainText
+                                  }
                                 }
                               }
                             }

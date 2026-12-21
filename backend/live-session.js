@@ -919,7 +919,7 @@ class LiveSessionManager {
           if (/429|rate limit|quota/i.test(msg)) {
             const ttl = /per day/i.test(msg) ? 300000 : 12000;
             this.rateLimitedUntil.set(candidateModel, Date.now() + ttl);
-            apiKeyPool.markExhausted(apiKey, msg, /per day/i.test(msg) ? 3600000 : 15000);
+            apiKeyPool.markExhausted(apiKey, msg, candidateModel);
             this.emit({ type: 'usage_updated', usage: apiKeyPool.getPublicSummary() });
           }
           const hasGoogleSearch = (typeof this.getTools === 'function' ? this.getTools() : []).some(
