@@ -112,13 +112,95 @@ function getToolDeclarations() {
             },
           },
         },
+        {
+          name: 'control_widget_ui',
+          description:
+            'Control Apsara own widget UI/UX overlay: minimize to a tiny corner orb (so the user sees the screen unobstructed while tasks run), restore from minimized, open/close settings drawer, show/hide automation card, show/hide/clear transcript, show/hide text bar, mute/unmute mic, or close the widget.',
+          behavior: Behavior.NON_BLOCKING,
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              action: {
+                type: 'STRING',
+                enum: [
+                  'minimize',
+                  'restore',
+                  'open_settings',
+                  'close_settings',
+                  'show_automation',
+                  'hide_automation',
+                  'show_transcript',
+                  'hide_transcript',
+                  'clear_transcript',
+                  'show_text_bar',
+                  'hide_text_bar',
+                  'mute_mic',
+                  'unmute_mic',
+                  'close',
+                ],
+              },
+            },
+            required: ['action'],
+          },
+        },
+        {
+          name: 'control_apsara_settings',
+          description:
+            'Read or change Apsara own settings: voice, liveModel, cuModel (working model), thinkingLevel, vadMode, includeThoughts, proactiveAudio, audioDucking, duckVolumePct, wakewordEnabled, wakeGreeting, wakewordSound, or audio devices (listAudioDevices, micName, speakerName). Automatically restarts/reconnects Live or wakeword if a changed setting requires it (unless autoRestart is false).',
+          behavior: Behavior.NON_BLOCKING,
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              voice: { type: 'STRING', description: 'Aoede, Kore, Puck, Charon, Fenrir, Leda, Orus, or Zephyr' },
+              liveModel: { type: 'STRING' },
+              cuModel: { type: 'STRING' },
+              thinkingLevel: { type: 'STRING', enum: ['minimal', 'low', 'medium', 'high', 'off'] },
+              vadMode: { type: 'STRING', enum: ['auto', 'manual'] },
+              includeThoughts: { type: 'BOOLEAN' },
+              proactiveAudio: { type: 'BOOLEAN' },
+              audioDucking: { type: 'BOOLEAN' },
+              duckVolumePct: { type: 'NUMBER', description: '5 to 90 percent' },
+              wakewordEnabled: { type: 'BOOLEAN' },
+              wakeGreeting: { type: 'BOOLEAN' },
+              wakewordSound: { type: 'STRING' },
+              micName: { type: 'STRING', description: 'PipeWire source name or partial label' },
+              speakerName: { type: 'STRING', description: 'PipeWire sink name or partial label' },
+              listAudioDevices: { type: 'BOOLEAN' },
+              autoRestart: { type: 'BOOLEAN', description: 'Default true: reconnect Live if a setting needs restart' },
+            },
+          },
+        },
+        {
+          name: 'restart_apsara',
+          description:
+            'Restart an Apsara component when requested or after configuration changes: live (reconnect Gemini Live voice), wakeword (restart local Apsara detector), shell (reload Omarchy widget UI), backend (restart gateway service), or all.',
+          behavior: Behavior.NON_BLOCKING,
+          parameters: {
+            type: 'OBJECT',
+            properties: {
+              target: {
+                type: 'STRING',
+                enum: ['live', 'wakeword', 'shell', 'backend', 'all'],
+              },
+            },
+            required: ['target'],
+          },
+        },
         ...getOmarchyToolDeclarations(Behavior),
       ],
     },
   ];
 }
 
-function createAutomationExecutor({ runner, getCuModel, onScreenFrame, onPreviewThumb }) {
+function createAutomationExecutor({
+  runner,
+  getCuModel,
+  onScreenFrame,
+  onPreviewThumb,
+  onUiCommand,
+  onSettingsChange,
+  onRestartTarget,
+}) {
   return async function executeTool(fnName, fnArgs = {}) {
     if (fnName === 'run_computer_task') {
       const task = runner.startTask(fnArgs.goal || '', {
@@ -229,6 +311,30 @@ function createAutomationExecutor({ runner, getCuModel, onScreenFrame, onPreview
           farewell: fnArgs.farewell || 'Goodbye!',
         },
       };
+    }
+
+    if (fnName === 'control_widget_ui') {
+      if (typeof onUiCommand === 'function') {
+        const res = await onUiCommand(fnArgs || {});
+        return { scheduling: 'WHEN_IDLE', result: res };
+      }
+      return { scheduling: 'WHEN_IDLE', result: { ok: false, error: 'UI control handler unavailable' } };
+    }
+
+    if (fnName === 'control_apsara_settings') {
+      if (typeof onSettingsChange === 'function') {
+        const res = await onSettingsChange(fnArgs || {});
+        return { scheduling: 'WHEN_IDLE', result: res };
+      }
+      return { scheduling: 'WHEN_IDLE', result: { ok: false, error: 'Settings handler unavailable' } };
+    }
+
+    if (fnName === 'restart_apsara') {
+      if (typeof onRestartTarget === 'function') {
+        const res = await onRestartTarget(fnArgs || {});
+        return { scheduling: 'WHEN_IDLE', result: res };
+      }
+      return { scheduling: 'WHEN_IDLE', result: { ok: false, error: 'Restart handler unavailable' } };
     }
 
     if (Object.prototype.hasOwnProperty.call(OMARCHY_TOOL_HANDLERS, fnName)) {

@@ -104,6 +104,7 @@ Item {
   property var pendingGate: null // null or { gateId, action, intent, explanation }
 
   // UI toggles
+  property bool minimized: false
   property bool showTextBar: false
   property bool showDrawer: false
   property bool showAutomationCard: false
@@ -151,6 +152,7 @@ Item {
   function open(payloadJson) {
     panelUnloadTimer.stop()
     root.opened = true
+    root.minimized = false
     var alreadyRunning = ctlProc.running
     sendCtl({ cmd: "set_ui_open", open: true })
     if (alreadyRunning) {
@@ -164,6 +166,9 @@ Item {
         var payload = JSON.parse(payloadJson)
         if (payload.tab === "settings" || payload.tab === "live") {
           root.showDrawer = true
+        }
+        if (payload.minimized !== undefined) {
+          root.minimized = Boolean(payload.minimized)
         }
         if (payload.voice) {
           sendCtl({ cmd: "start_voice", wakeGreeting: Boolean(payload.wakeGreeting) })
@@ -580,6 +585,41 @@ Item {
       root.showTranscriptCard = false
       root.transcriptExpanded = false
       root.close()
+    } else if (ev === "ui_command") {
+      var act = String(msg.action || "")
+      if (act === "minimize") {
+        root.minimized = true
+        root.showDrawer = false
+        root.showTextBar = false
+      } else if (act === "restore") {
+        root.opened = true
+        root.minimized = false
+      } else if (act === "open_settings") {
+        root.opened = true
+        root.minimized = false
+        root.showDrawer = true
+      } else if (act === "close_settings") {
+        root.showDrawer = false
+      } else if (act === "show_automation") {
+        root.minimized = false
+        root.showAutomationCard = true
+      } else if (act === "hide_automation") {
+        root.showAutomationCard = false
+      } else if (act === "show_transcript") {
+        root.minimized = false
+        root.showTranscriptCard = true
+      } else if (act === "hide_transcript") {
+        root.showTranscriptCard = false
+      } else if (act === "clear_transcript") {
+        root.clearTranscript()
+      } else if (act === "show_text_bar") {
+        root.minimized = false
+        root.showTextBar = true
+      } else if (act === "hide_text_bar") {
+        root.showTextBar = false
+      } else if (act === "close") {
+        root.close()
+      }
     } else if (ev === "error") {
       root.pushTranscriptEvent("error", "ERR", String(msg.message || "Error"))
     }
@@ -682,7 +722,7 @@ Item {
       color: "transparent"
       WlrLayershell.namespace: "omarchy.apsara"
       WlrLayershell.layer: WlrLayer.Overlay
-      WlrLayershell.keyboardFocus: root.showTextBar || root.showDrawer ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+      WlrLayershell.keyboardFocus: (!root.minimized && (root.showTextBar || root.showDrawer)) ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
       exclusionMode: ExclusionMode.Ignore
 
       anchors {
@@ -717,7 +757,7 @@ Item {
         // 1. Minimal Automation & Voice Settings Drawer
         Loader {
           id: drawerLoader
-          active: root.showDrawer
+          active: !root.minimized && root.showDrawer
           visible: active
           anchors.right: parent.right
           sourceComponent: drawerComponent
@@ -1365,7 +1405,7 @@ Item {
         // 2. Desktop Automation Card (Goal + Live Preview + Gate + Step Log)
         Loader {
           id: automationLoader
-          active: root.showAutomationCard && (root.cuGoal !== "" || cuStepsModel.count > 0 || root.pendingGate !== null)
+          active: !root.minimized && root.showAutomationCard && (root.cuGoal !== "" || cuStepsModel.count > 0 || root.pendingGate !== null)
           visible: active
           anchors.right: parent.right
           sourceComponent: automationComponent
@@ -1792,7 +1832,7 @@ Item {
         // 3. Streaming Voice Transcript Card (compact, toggleable)
         Loader {
           id: transcriptLoader
-          active: root.showTranscriptCard && transcriptModel.count > 0
+          active: !root.minimized && root.showTranscriptCard && transcriptModel.count > 0
           visible: active
           anchors.right: parent.right
           sourceComponent: transcriptComponent
@@ -1978,7 +2018,7 @@ Item {
         // 4. Inline Automation Task / PTT Bar
         Loader {
           id: textBarLoader
-          active: root.showTextBar || root.vadMode === "manual"
+          active: !root.minimized && (root.showTextBar || root.vadMode === "manual")
           visible: active
           anchors.right: parent.right
           sourceComponent: textBarComponent
@@ -2071,9 +2111,36 @@ Item {
           }
         }
 
-        // 5. Main Compact Floating Siri-Robot Automation Pill
+        // 5. Minimized Corner Orb (only when minimized; zero screen clutter during automation)
+        Rectangle {
+          id: miniOrb
+          visible: root.minimized
+          anchors.right: parent.right
+          width: Commons.Style.space(48)
+          height: Commons.Style.space(48)
+          radius: width / 2
+          color: root.surfaceBg
+          border.width: 1
+          border.color: (root.voiceConnected || root.automationRunning) ? Commons.Color.accent : root.surfaceBorder
+
+          ApsaraSiriCore {
+            anchors.centerIn: parent
+            active: root.opened && root.minimized
+            connected: root.voiceConnected
+            listening: root.voiceListening
+            speaking: root.voiceSpeaking
+            thinking: root.thinkingActive || root.automationRunning
+            muted: root.micMuted
+            audioLevel: root.audioLevel
+            coreSize: 38
+            onClicked: root.minimized = false
+          }
+        }
+
+        // 5b. Main Compact Floating Siri-Robot Automation Pill
         Rectangle {
           id: mainPill
+          visible: !root.minimized
           anchors.right: parent.right
           width: pillRow.implicitWidth + Commons.Style.space(24)
           height: Commons.Style.space(72)
@@ -2089,7 +2156,7 @@ Item {
 
             ApsaraSiriCore {
               anchors.verticalCenter: parent.verticalCenter
-              active: root.opened
+              active: root.opened && !root.minimized
               connected: root.voiceConnected
               listening: root.voiceListening
               speaking: root.voiceSpeaking
@@ -2181,6 +2248,7 @@ Item {
                 { id: "auto", glyph: "󰚩", active: root.showAutomationCard || root.automationRunning },
                 { id: "text", glyph: "󰍡", active: root.showTextBar },
                 { id: "drawer", glyph: "󰙵", active: root.showDrawer },
+                { id: "minimize", glyph: "󰖰", active: false },
                 { id: "close", glyph: "󰅖", active: false }
               ]
               delegate: Rectangle {
@@ -2213,6 +2281,10 @@ Item {
                       root.showTextBar = !root.showTextBar
                     } else if (modelData.id === "drawer") {
                       root.showDrawer = !root.showDrawer
+                    } else if (modelData.id === "minimize") {
+                      root.minimized = true
+                      root.showDrawer = false
+                      root.showTextBar = false
                     } else if (modelData.id === "close") {
                       if (root.voiceConnected || root.voiceConnecting) root.sendCtl({ cmd: "stop_voice" })
                       root.dismiss()

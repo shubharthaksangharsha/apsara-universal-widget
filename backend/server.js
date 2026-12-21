@@ -71,6 +71,7 @@ const AUTOMATION_SYSTEM_PROMPT = `You are Apsara, a fast, natural real-time voic
 - Games: use game_control (Game Manager) to list the library and launch, stop, pause or resume games when asked.
 - Face unlock: use facecam_control (FaceCam Lock) to check its status or open its settings.
 - For Bluetooth, monitors and games, only change something or launch something when the user asks for it, then report the result in one short sentence.
+- You also control your own widget UI/UX (control_widget_ui: minimize, restore, settings drawer, automation card, transcript, text bar, mute), your own settings/audio devices (control_apsara_settings), and restarts (restart_apsara). When running screen automation or when the user asks you to get out of the way / keep the overlay small, use control_widget_ui with action="minimize".
 - Keep spoken answers natural, crisp, and direct (1-2 sentences).`;
 
 const LIVE_CONFIG_PATH = path.join(os.homedir(), '.config', 'apsara-widget', 'live-config.json');
@@ -503,6 +504,33 @@ function createAutomationBackend({
     };
   }
 
+  function listPactlNodes(kind) {
+    try {
+      const raw = execFileSync('pactl', ['--format=json', 'list', kind], { encoding: 'utf8', timeout: 1500 });
+      const items = JSON.parse(raw);
+      return (Array.isArray(items) ? items : [])
+        .filter((x) => {
+          const name = String(x?.name || '');
+          if (!name || name.includes('apsara_aec')) return false;
+          if (kind === 'sources' && name.endsWith('.monitor')) return false;
+          const ports = Array.isArray(x?.ports) ? x.ports : [];
+          if (ports.length === 0) return true;
+          return ports.some((p) => String(p?.availability || '') !== 'not available');
+        })
+        .map((x) => ({ name: String(x.name), label: String(x.description || x.name) }));
+    } catch {
+      return [];
+    }
+  }
+
+  function resolvePactlTarget(kind, query) {
+    const q = String(query || '').trim().toLowerCase();
+    const nodes = listPactlNodes(kind);
+    const exact = nodes.find((n) => n.name.toLowerCase() === q || n.label.toLowerCase() === q);
+    if (exact) return exact;
+    return nodes.find((n) => n.name.toLowerCase().includes(q) || n.label.toLowerCase().includes(q)) || null;
+  }
+
   function createLiveExecutorFor(getMgr) {
     return createAutomationExecutor({
       runner: cuRunner,
@@ -520,6 +548,200 @@ function createAutomationBackend({
       onPreviewThumb: (preview, monitor) => {
         broadcastToClients({ type: 'cu_preview', taskId: cuRunner.snapshot.taskId, preview, monitor });
         broadcastBridgeJson({ type: 'ai_preview', taskId: cuRunner.snapshot.taskId, preview, monitor });
+      },
+      onUiCommand: async ({ action }) => {
+        const act = String(action || '').trim();
+        broadcastToClients({ type: 'widget_ui_command', data: { action: act } });
+        return { ok: true, action: act };
+      },
+      onSettingsChange: async (args = {}) => {
+        const mgr = getMgr();
+        const patch = {};
+        const wakePatch = {};
+        const reconnectFields = [];
+
+        if (args.voice !== undefined) {
+          patch.voice = String(args.voice);
+          reconnectFields.push('voice');
+        }
+        if (args.liveModel !== undefined) {
+          patch.model = normalizeLiveModelId(args.liveModel);
+          reconnectFields.push('liveModel');
+        }
+        if (args.cuModel !== undefined) {
+          patch.cuModel = normalizeCuModelId(args.cuModel);
+          cuRunner.model = patch.cuModel;
+        }
+        if (args.thinkingLevel !== undefined) {
+          patch.thinkingLevel = String(args.thinkingLevel);
+          reconnectFields.push('thinkingLevel');
+        }
+        if (args.vadMode !== undefined) {
+          patch.vadMode = args.vadMode === 'manual' ? 'manual' : 'auto';
+          reconnectFields.push('vadMode');
+        }
+        if (args.includeThoughts !== undefined) {
+          patch.includeThoughts = Boolean(args.includeThoughts);
+          reconnectFields.push('includeThoughts');
+        }
+        if (args.proactiveAudio !== undefined) {
+          patch.proactiveAudio = Boolean(args.proactiveAudio);
+          reconnectFields.push('proactiveAudio');
+        }
+        if (args.audioDucking !== undefined) {
+          patch.audioDucking = Boolean(args.audioDucking);
+        }
+        if (args.duckVolumePct !== undefined) {
+          patch.duckVolumePct = clampDuckPct(args.duckVolumePct, serverLiveConfig.duckVolumePct);
+        }
+
+        let liveConfigOut = { ...serverLiveConfig };
+        if (Object.keys(patch).length > 0) {
+          if (mgr) mgr.updateConfig(patch);
+          liveConfigOut = saveServerLiveConfig(patch);
+          broadcastToClients({ type: 'live_config', config: liveConfigOut });
+        }
+
+        let wakeConfigOut = { ...wakewordConfig };
+        if (args.wakewordEnabled !== undefined) wakePatch.enabled = Boolean(args.wakewordEnabled);
+        if (args.wakeGreeting !== undefined) wakePatch.wakeGreeting = Boolean(args.wakeGreeting);
+        if (args.wakewordSound !== undefined) wakePatch.sound = String(args.wakewordSound);
+        if (Object.keys(wakePatch).length > 0) {
+          wakeConfigOut = saveWakewordConfig(wakePatch);
+          if (typeof wakePatch.enabled === 'boolean') {
+            syncWakewordService(wakeConfigOut.enabled, () => {
+              broadcastToClients({
+                type: 'wakeword_config',
+                config: { ...wakewordConfig },
+                sounds: listWakewordSounds(),
+                status: readWakewordStatus(),
+              });
+            });
+          }
+          broadcastToClients({
+            type: 'wakeword_config',
+            config: wakeConfigOut,
+            sounds: listWakewordSounds(),
+            status: readWakewordStatus(),
+          });
+        }
+
+        const switchedDevices = {};
+        if (args.micName) {
+          const match = resolvePactlTarget('sources', args.micName);
+          if (match) {
+            try {
+              execFileSync('pactl', ['set-default-source', match.name], { timeout: 1500 });
+              switchedDevices.mic = match;
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (args.speakerName) {
+          const match = resolvePactlTarget('sinks', args.speakerName);
+          if (match) {
+            try {
+              execFileSync('pactl', ['set-default-sink', match.name], { timeout: 1500 });
+              execFileSync('pactl', ['set-sink-mute', match.name, '0'], { timeout: 1000 });
+              switchedDevices.speaker = match;
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        let restarted = null;
+        if (reconnectFields.length > 0 && args.autoRestart !== false && mgr) {
+          restarted = 'live';
+          setTimeout(() => {
+            try {
+              mgr.disconnect();
+              mgr.systemInstruction = AUTOMATION_SYSTEM_PROMPT;
+              mgr.connect().catch(() => {});
+            } catch {
+              // ignore
+            }
+          }, 650);
+        }
+
+        return {
+          ok: true,
+          liveConfig: liveConfigOut,
+          wakewordConfig: wakeConfigOut,
+          switchedDevices,
+          restarted,
+          needsRestart: reconnectFields.length > 0 ? reconnectFields : [],
+          ...(args.listAudioDevices ? { sources: listPactlNodes('sources'), sinks: listPactlNodes('sinks') } : {}),
+        };
+      },
+      onRestartTarget: async ({ target }) => {
+        const t = String(target || 'live').toLowerCase();
+        const mgr = getMgr();
+        const widgetBin = path.join(__dirname, '..', 'bin', 'apsara-widget');
+        if (t === 'live') {
+          if (mgr) {
+            setTimeout(() => {
+              try {
+                mgr.disconnect();
+                mgr.systemInstruction = AUTOMATION_SYSTEM_PROMPT;
+                mgr.connect().catch(() => {});
+              } catch {
+                // ignore
+              }
+            }, 600);
+          }
+          return { ok: true, restarted: 'live' };
+        }
+        if (t === 'wakeword') {
+          const child = spawn(widgetBin, ['wakeword-restart'], { detached: true, stdio: 'ignore' });
+          child.unref();
+          return { ok: true, restarted: 'wakeword' };
+        }
+        if (t === 'shell') {
+          setTimeout(() => {
+            try {
+              const child = spawn('omarchy-restart-shell', [], { detached: true, stdio: 'ignore' });
+              child.unref();
+            } catch {
+              // ignore
+            }
+          }, 500);
+          return { ok: true, restarted: 'shell' };
+        }
+        if (t === 'backend') {
+          setTimeout(() => {
+            try {
+              const child = spawn('systemctl', ['--user', 'restart', 'apsara-widget-backend.service'], {
+                detached: true,
+                stdio: 'ignore',
+              });
+              child.unref();
+            } catch {
+              // ignore
+            }
+          }, 450);
+          return { ok: true, restarted: 'backend' };
+        }
+        if (t === 'all') {
+          const wChild = spawn(widgetBin, ['wakeword-restart'], { detached: true, stdio: 'ignore' });
+          wChild.unref();
+          setTimeout(() => {
+            try {
+              const sChild = spawn('omarchy-restart-shell', [], { detached: true, stdio: 'ignore' });
+              sChild.unref();
+              const bChild = spawn('systemctl', ['--user', 'restart', 'apsara-widget-backend.service'], {
+                detached: true,
+                stdio: 'ignore',
+              });
+              bChild.unref();
+            } catch {
+              // ignore
+            }
+          }, 500);
+          return { ok: true, restarted: 'all' };
+        }
+        return { ok: false, error: `Unknown restart target: ${t}` };
       },
     });
   }

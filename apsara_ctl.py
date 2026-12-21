@@ -301,6 +301,7 @@ class ApsaraDaemon:
         self.speaking_until = 0.0
         self.session_seq = 0
         self.bye_turn_done = threading.Event()
+        self.aec_ready = threading.Event()
         self.pending_wake_greeting = False
         self.interaction_in_progress = False
         self._cu_sig: tuple = ()
@@ -656,6 +657,13 @@ class ApsaraDaemon:
             if mod_out.isdigit():
                 self.aec_module_id = mod_out
                 self.aec_source_name = "apsara_aec_mic"
+                try:
+                    subprocess.run(["pactl", "set-sink-mute", "apsara_aec_spk", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+                    subprocess.run(["pactl", "set-sink-volume", "apsara_aec_spk", "65536"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+                    if def_sink and "apsara_aec" not in def_sink:
+                        subprocess.run(["pactl", "set-sink-mute", def_sink, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+                except Exception:
+                    pass
                 return self.aec_source_name
         except Exception:
             pass
@@ -683,7 +691,7 @@ class ApsaraDaemon:
                 "--rate=24000",
                 "--channels=1",
                 "--raw",
-                "--latency-msec=25",
+                "--latency-msec=75",
                 "--property=media.name=Apsara Voice",
             ]
             if self.aec_module_id:
@@ -737,6 +745,7 @@ class ApsaraDaemon:
             self.play_event.set()
 
     def _playback_worker(self, seq: int) -> None:
+        self.aec_ready.wait(timeout=0.65)
         next_frame_ts = 0.0
         active_gen = -1
         was_speaking = False
@@ -770,8 +779,8 @@ class ApsaraDaemon:
             frame_sec = max(0.01, len(frame) / 48000.0)
             now = time.monotonic()
             ahead = next_frame_ts - now
-            if ahead > 0.065:
-                end_sleep = now + (ahead - 0.045)
+            if ahead > 0.14:
+                end_sleep = now + (ahead - 0.10)
                 while self.voice_active and self.session_seq == seq and self.play_gen == gen and time.monotonic() < end_sleep:
                     time.sleep(0.012)
                 if not self.voice_active or self.session_seq != seq or self.play_gen != gen:
@@ -816,6 +825,7 @@ class ApsaraDaemon:
             self.session_seq += 1
             seq = self.session_seq
             self.bye_turn_done.clear()
+            self.aec_ready.clear()
             self.pending_wake_greeting = bool(wake_greeting)
         self._set_voice_active_flag(True)
         emit({"event": "voice_state", "connected": False, "connecting": True, "statusText": "Connecting..."})
@@ -961,6 +971,11 @@ class ApsaraDaemon:
                             self.duck_pct = max(5, min(90, int(cfg.get("duckVolumePct"))))
                         except Exception:
                             pass
+                    if self.voice_active:
+                        if self.duck_enabled:
+                            self._spawn(self._apply_ducking)
+                        else:
+                            self._spawn(self._restore_ducked_streams)
                     emit({
                         "event": "live_config",
                         "config": cfg,
@@ -1034,6 +1049,20 @@ class ApsaraDaemon:
                     self.screen_sharing = False
                     emit({"event": "screen_share_state", "active": False})
 
+                elif mtype == "widget_ui_command":
+                    data = msg.get("data") or {}
+                    action = str(data.get("action") or "").strip()
+                    if action == "mute_mic":
+                        self.muted = True
+                        if self.ws and not self.ws.closed:
+                            self._spawn(self.ws.send_json, {"type": "audio_stream_end"})
+                        emit({"event": "muted_state", "muted": True})
+                    elif action == "unmute_mic":
+                        self.muted = False
+                        emit({"event": "muted_state", "muted": False})
+                    else:
+                        emit({"event": "ui_command", **data})
+
                 elif mtype == "trigger_bye":
                     farewell = (msg.get("data") or {}).get("farewell") or "Goodbye!"
                     seq = self.session_seq
@@ -1071,8 +1100,10 @@ class ApsaraDaemon:
 
         with self.aec_lock:
             if not self.voice_active or self.session_seq != seq:
+                self.aec_ready.set()
                 return
             source_name = self._ensure_aec_source()
+            self.aec_ready.set()
             if not self.voice_active or self.session_seq != seq:
                 self._cleanup_aec()
                 return
@@ -1401,6 +1432,23 @@ class ApsaraDaemon:
             if snk and shutil.which("pactl"):
                 def _set_sink():
                     subprocess.run(["pactl", "set-default-sink", snk], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+                    subprocess.run(["pactl", "set-sink-mute", snk, "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+                    if self.voice_active:
+                        self.active_voice_sink = snk
+                        inputs = self._pactl_json(["list", "sink-inputs"]) or []
+                        for si in inputs:
+                            if not isinstance(si, dict):
+                                continue
+                            idx = si.get("index")
+                            if not isinstance(idx, int):
+                                continue
+                            props = si.get("properties") or {}
+                            node_name = str(props.get("node.name") or "").lower()
+                            owner_mod = str(si.get("owner_module") or "")
+                            is_aec_loop = (self.aec_module_id and owner_mod == str(self.aec_module_id)) or ("apsara_aec" in node_name)
+                            is_own_paplay = self.play_proc and str(props.get("application.process.id") or "") == str(self.play_proc.pid)
+                            if is_aec_loop or (is_own_paplay and not self.aec_module_id):
+                                subprocess.run(["pactl", "move-sink-input", str(idx), snk], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
                     aud = self._query_audio_state()
                     self._audio_sig = self._audio_signature(aud)
                     emit({"event": "audio_state", "audio": aud})
