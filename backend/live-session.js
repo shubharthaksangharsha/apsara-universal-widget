@@ -580,13 +580,13 @@ class LiveSessionManager {
         ...(interTools.length > 0 ? { tools: interTools } : {}),
         generation_config: genConfig,
       },
-      { timeout_ms: 15000 }
+      { timeout_ms: 7000 }
     );
 
     const conn = await ai.interactions.connect(
       interaction.id,
       { api_version: 'v1beta' },
-      { timeout_ms: 15000 }
+      { timeout_ms: 7000 }
     );
 
     this.transportMode = 'interactions';
@@ -610,12 +610,17 @@ class LiveSessionManager {
           this.emit({ type: 'ready' });
           resolve();
         }
-      }, 2500);
+      }, 400);
 
       (async () => {
         try {
           for await (const ev of conn.receive()) {
-            if (!settled && (ev.event_type === 'interaction.connected' || ev.event_type === 'interaction.status_update')) {
+            if (
+              !settled &&
+              (ev.event_type === 'interaction.connected' ||
+                ev.event_type === 'interaction.status_update' ||
+                ev.event_type === 'output.audio.append')
+            ) {
               settled = true;
               clearTimeout(timer);
               this.emit({ type: 'ready' });
@@ -855,11 +860,16 @@ class LiveSessionManager {
     });
 
     const chain = getLiveFallbackChain(this.config.model);
+    if (!this.rateLimitedUntil) this.rateLimitedUntil = new Map();
     let lastError = null;
 
     try {
       for (let i = 0; i < chain.length; i++) {
         const candidateModel = chain[i];
+        const cooldownUntil = this.rateLimitedUntil.get(candidateModel) || 0;
+        if (i > 0 && Date.now() < cooldownUntil) {
+          continue;
+        }
         try {
           if (i > 0) {
             this.emit({
@@ -887,6 +897,10 @@ class LiveSessionManager {
           return this.getPublicConfig();
         } catch (err) {
           const msg = err.message || '';
+          if (/429|rate limit|quota/i.test(msg)) {
+            const ttl = /per day/i.test(msg) ? 300000 : 12000;
+            this.rateLimitedUntil.set(candidateModel, Date.now() + ttl);
+          }
           const hasGoogleSearch = (typeof this.getTools === 'function' ? this.getTools() : []).some(
             (t) => t && t.googleSearch
           );
